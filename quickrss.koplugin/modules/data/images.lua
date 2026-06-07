@@ -44,6 +44,10 @@ local function downloadImageLuaSec(url, fpath)
     local ltn12      = require("ltn12")
     local socketutil = require("socketutil")
 
+    -- Shorter timeouts for images (10s connect, 15s total) so stuck downloads fail fast
+    local CONNECT_TIMEOUT = 10
+    local TOTAL_TIMEOUT   = 15
+
     local MAX_RETRIES = 2
     local sink, ok, code, headers
 
@@ -52,15 +56,14 @@ local function downloadImageLuaSec(url, fpath)
         local net_err = false
         for _ = 1, 3 do
             sink = {}
-            socketutil:set_timeout(
-                socketutil.LARGE_BLOCK_TIMEOUT,
-                socketutil.LARGE_TOTAL_TIMEOUT
-            )
+            socketutil:set_timeout(CONNECT_TIMEOUT, TOTAL_TIMEOUT)
+            logger.dbg("QuickRSS: downloading image:", current_url)
             ok, code, headers = https.request{
                 url  = current_url,
                 sink = ltn12.sink.table(sink),
             }
             socketutil:reset_timeout()
+            logger.dbg("QuickRSS: download result:", ok, code, "for:", current_url)
 
             if not ok then
                 net_err = true
@@ -82,7 +85,7 @@ local function downloadImageLuaSec(url, fpath)
 
         if net_err then
             if attempt <= MAX_RETRIES then
-                logger.dbg("QuickRSS: image retry", attempt, "for:", url, code)
+                logger.dbg("QuickRSS: image retry", attempt, "for:", url, "error:", code)
                 os.execute("sleep 1")
             else
                 logger.warn("QuickRSS: image download error:", url, code)
@@ -92,6 +95,7 @@ local function downloadImageLuaSec(url, fpath)
             logger.warn("QuickRSS: image download failed:", url, "HTTP", code)
             return false
         else
+            logger.dbg("QuickRSS: image downloaded OK:", url)
             break  -- success
         end
     end
@@ -122,8 +126,13 @@ local function downloadImage(url)
 
     -- Cache hit
     local f = io.open(fpath, "rb")
-    if f then f:close(); return fname end
+    if f then
+        f:close()
+        logger.dbg("QuickRSS: image cache HIT:", fname)
+        return fname
+    end
 
+    logger.dbg("QuickRSS: image cache MISS, downloading:", url)
     local ok = downloadImageLuaSec(url, fpath)
     if ok then
         logger.dbg("QuickRSS: cached image", fname, "from:", url)

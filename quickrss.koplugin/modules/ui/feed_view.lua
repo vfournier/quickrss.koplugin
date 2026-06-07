@@ -293,14 +293,24 @@ function QuickRSSUI:_fetch()
 
             -- Carry over image_path from cached articles so we don't
             -- re-download thumbnails that are already on disk.
+            -- Also carry over localized content (with local image paths) so
+            -- we don't re-download inline images on every fetch.
             -- Verify the file still exists — if it was deleted (e.g. by
             -- cleanOrphanedImages after an images-off fetch cycle), skip
             -- the carry-over so the image gets re-downloaded.
             for _, art in ipairs(articles) do
                 local cached = cached_by_link[art.link]
-                if cached and cached.image_path
-                and lfs.attributes(cached.image_path, "mode") == "file" then
-                    art.image_path = cached.image_path
+                if cached then
+                    -- Restore thumbnail
+                    if cached.image_path
+                    and lfs.attributes(cached.image_path, "mode") == "file" then
+                        art.image_path = cached.image_path
+                    end
+                    -- Restore localized content if it has no remote image URLs
+                    if cached.content
+                    and not cached.content:find('src%s*=%s*["\']https?://') then
+                        art.content = cached.content
+                    end
                 end
             end
 
@@ -326,6 +336,11 @@ function QuickRSSUI:_fetch()
                             self:_showStatus(T(thumb_msg, j, #thumb_todo))
                             UIManager:forceRePaint()
                         end
+                        -- Show which article we're processing
+                        local title = art.title or "?"
+                        if #title > 40 then title = title:sub(1, 37) .. "…" end
+                        self:_showStatus(T(_("Downloading thumbnail for: %1\n(%2/%3)"), title, j, #thumb_todo))
+                        UIManager:forceRePaint()
                         local fname = AR.downloadImage(art.image_url)
                         if fname then
                             art.image_path = AR.IMAGE_DIR .. "/" .. fname
@@ -360,6 +375,11 @@ function QuickRSSUI:_fetch()
                             self:_showStatus(T(img_msg, j, #img_arts))
                             UIManager:forceRePaint()
                         end
+                        -- Show which article we're processing
+                        local title = art.title or "?"
+                        if #title > 40 then title = title:sub(1, 37) .. "…" end
+                        self:_showStatus(T(_("Caching images for: %1\n(%2/%3)"), title, j, #img_arts))
+                        UIManager:forceRePaint()
                         art.content = AR.localizeImages(AR.constrainImages(art.content))
                     end
                 end

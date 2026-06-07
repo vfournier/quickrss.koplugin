@@ -1,2 +1,35 @@
-references/
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+
+# Thumbnails
+._*
+
+# Files that might appear on external disk
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Editor/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+koreader.log
 crash.log
+
+# Build artifacts
+*.o
+*.so
+*.dylib
+
+# Project specific
+references/
