@@ -11,6 +11,7 @@
 local Blitbuffer      = require("ffi/blitbuffer")
 local Device          = require("device")
 local Font            = require("ui/font")
+local Images          = require("modules/data/images")
 local lfs             = require("libs/libkoreader-lfs")
 local FrameContainer  = require("ui/widget/container/framecontainer")
 local Geom            = require("ui/geometry")
@@ -21,6 +22,7 @@ local ImageWidget     = require("ui/widget/imagewidget")
 local InputContainer  = require("ui/widget/container/inputcontainer")
 local Size            = require("ui/size")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
+local TextUtil        = require("modules/data/text_util")
 local TextWidget      = require("ui/widget/textwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
@@ -33,16 +35,7 @@ local Screen = Device.screen
 -- Persists across page turns so the expensive probe decode is only done once
 -- per image per session, not twice per card on every page turn.
 local _cover_scale_cache = {}
-
--- Extract a short human-readable date from RSS pubDate or Atom ISO-8601.
-local function formatDate(raw)
-    if not raw or raw == "" then return nil end
-    local d = raw:match("%a+,%s+(%d+%s+%a+%s+%d+)")
-    if d then return d end
-    d = raw:match("(%d%d%d%d%-%d%d%-%d%d)")
-    if d then return d end
-    return raw  -- fallback: return as-is
-end
+local formatDate = TextUtil.formatDate
 
 -- ── Shared layout constants (exported so ui.lua can use them) ─────────────────
 local PAD     = Screen:scaleBySize(10)   -- general-purpose padding unit
@@ -90,23 +83,18 @@ function ArticleItem:init()
     local snippet_face = Font:getFace("smallinfofont", sz)
     local meta_face    = Font:getFace("smallinfofont", math.max(8, sz - 2))
 
-    -- ── Left column: thumbnail image (only when available) ────────────────────
-    -- Cover/crop approach: probe with scale_factor=0 (fit) to learn the fitted
-    -- dimensions, then compute a cover scale so the scaled image fills at least
-    -- THUMB_W × THUMB_H.  ImageWidget's default center_x/y_ratio = 0.5 makes it
-    -- automatically crop to the centre when the bb exceeds the declared width/height.
+    -- ── Left column: thumbnail image (only when available and supported) ─────
     local thumbnails_enabled = s.thumbnails_enabled
-    local has_thumb = thumbnails_enabled and self.article.image_path
-        and lfs.attributes(self.article.image_path, "mode") == "file"
+    local img_path = self.article.image_path
+    local img_attr = img_path and Images.isSupportedImagePath(img_path) and lfs.attributes(img_path)
+    local has_thumb = thumbnails_enabled and img_attr and img_attr.mode == "file" and (img_attr.size or 0) > 0
     local thumb
     if has_thumb then
-        -- Look up the precomputed cover_scale; only probe if this is the
-        -- first time we've seen this image this session.
-        local cover_scale = _cover_scale_cache[self.article.image_path]
+        local cover_scale = _cover_scale_cache[img_path]
         if not cover_scale then
             local ok, result = pcall(function()
                 local probe = ImageWidget:new{
-                    file          = self.article.image_path,
+                    file          = img_path,
                     width         = THUMB_W,
                     height        = THUMB_H,
                     scale_factor  = 0,
@@ -124,25 +112,37 @@ function ArticleItem:init()
             end)
             if ok and result then
                 cover_scale = result
-                _cover_scale_cache[self.article.image_path] = cover_scale
+                _cover_scale_cache[img_path] = cover_scale
             else
                 has_thumb = false
             end
         end
 
-        thumb = FrameContainer:new{
-            padding    = 0,
-            margin     = 0,
-            bordersize = 0,
-            background = Blitbuffer.COLOR_LIGHT_GRAY,
-            ImageWidget:new{
-                file          = self.article.image_path,
-                width         = THUMB_W,
-                height        = THUMB_H,
-                scale_factor  = cover_scale,
-                file_do_cache = false,
-            },
-        }
+        if has_thumb and cover_scale then
+            local ok, widget = pcall(function()
+                return ImageWidget:new{
+                    file          = img_path,
+                    width         = THUMB_W,
+                    height        = THUMB_H,
+                    scale_factor  = cover_scale,
+                    file_do_cache = false,
+                }
+            end)
+            if ok and widget then
+                thumb = FrameContainer:new{
+                    padding    = 0,
+                    margin     = 0,
+                    bordersize = 0,
+                    background = Blitbuffer.COLOR_LIGHT_GRAY,
+                    widget,
+                }
+            else
+                _cover_scale_cache[img_path] = nil
+                has_thumb = false
+            end
+        else
+            has_thumb = false
+        end
     end
 
     -- ── Right column: meta · title · snippet ─────────────────────────────────

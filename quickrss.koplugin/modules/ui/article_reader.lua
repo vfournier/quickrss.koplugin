@@ -12,6 +12,7 @@
 
 local Blitbuffer       = require("ffi/blitbuffer")
 local Button           = require("ui/widget/button")
+local Cache            = require("modules/data/cache")
 local Config           = require("modules/data/config")
 local Device           = require("device")
 local Event            = require("ui/event")
@@ -23,45 +24,27 @@ local HorizontalSpan   = require("ui/widget/horizontalspan")
 local Images           = require("modules/data/images")
 local ImageViewer      = require("ui/widget/imageviewer")
 local InputContainer   = require("ui/widget/container/inputcontainer")
+local lfs              = require("libs/libkoreader-lfs")
 local LineWidget       = require("ui/widget/linewidget")
 local ButtonDialog     = require("ui/widget/buttondialog")
 local Font             = require("ui/font")
 local Icons            = require("modules/ui/icons")
+local NetworkMgr       = require("ui/network/manager")
 local Notification     = require("ui/widget/notification")
 local QRMessage        = require("ui/widget/qrmessage")
 local ScrollHtmlWidget = require("ui/widget/scrollhtmlwidget")
 local Size             = require("ui/size")
+local TextUtil         = require("modules/data/text_util")
 local TitleBar         = require("ui/widget/titlebar")
 local Translator       = require("ui/translator")
 local UIManager        = require("ui/uimanager")
 local VerticalGroup    = require("ui/widget/verticalgroup")
 local _                = require("gettext")
 
-local Screen    = Device.screen
-local IMAGE_DIR = Images.IMAGE_DIR
-
--- Escape the five XML/HTML special characters.
-local function escapeHtml(s)
-    local r = (s or "")
-        :gsub("&",  "&amp;")
-        :gsub("<",  "&lt;")
-        :gsub(">",  "&gt;")
-        :gsub('"',  "&quot;")
-        :gsub("'",  "&#39;")
-    return r
-end
-
--- Extract a human-readable date from a raw RSS pubDate or Atom ISO-8601 string.
-local function formatDate(raw)
-    if not raw or raw == "" then return nil end
-    -- RSS pubDate: "Mon, 01 Jan 2024 00:00:00 +0000" → "01 Jan 2024"
-    local d = raw:match("%a+,%s+(%d+%s+%a+%s+%d+)")
-    if d then return d end
-    -- Atom ISO-8601: "2024-01-01T00:00:00Z" → "2024-01-01"
-    d = raw:match("(%d%d%d%d%-%d%d%-%d%d)")
-    if d then return d end
-    return raw  -- fallback: return as-is
-end
+local Screen     = Device.screen
+local IMAGE_DIR  = Images.IMAGE_DIR
+local escapeHtml = TextUtil.escapeHtml
+local formatDate = TextUtil.formatDate
 
 -- Estimate reading time from plain text (~200 wpm).  Returns "~N min read"
 -- or nil when the text is too short to be worth displaying.
@@ -116,7 +99,7 @@ body {
     font-family: %s;
     font-size: %.1fpt;
     line-height: %.1f;
-    text-align: justify;
+    text-align: %s;
 }
 .content             { margin: 0 1em 0 1.5em; padding-top: 0.5em; }
 p                    { margin: 0.6em 0; }
@@ -130,13 +113,15 @@ a                    { text-decoration: underline; }
 .meta                { font-size: 0.85em; margin: 0 0 0.8em; }
 hr                   { border: none; border-top: 1px solid #999999; margin: 0.8em 0 1em; }
 figure               { text-align: center; margin: 0.5em 0; }
-]], font_family, scaled_size, prefs.line_spacing / 10)
+]], font_family, scaled_size, prefs.line_spacing / 10,
+        (prefs.justify == false) and "left" or "justify")
 end
 
 -- ─────────────────────────────────────────────────────────────────────────────
 local ArticleReader = InputContainer:extend{
     article       = nil,   -- populated by caller
-    articles      = nil,   -- optional: full list for prev/next navigation
+    articles      = nil,   -- optional: list for prev/next navigation (may be filtered)
+    all_articles  = nil,   -- optional: full unfiltered cache list for persistence
     article_index = 0,     -- position of `article` within `articles`
     on_close      = nil,   -- callback when user exits the reader (not on navigate)
 }
@@ -146,7 +131,9 @@ function ArticleReader:init()
     local screen_h = Screen:getHeight()
 
     self.key_events = {
-        Close = { { "Back" }, doc = "close article reader" },
+        Close    = { { "Back" }, doc = "close article reader" },
+        NextPage = { { "RPgFwd" }, { "LPgFwd" }, doc = "scroll down" },
+        PrevPage = { { "RPgBack" }, { "LPgBack" }, doc = "scroll up" },
     }
 
     -- Swipe left/right to navigate between articles
@@ -253,8 +240,10 @@ function ArticleReader:init()
     local article_images_enabled = Config.getArticleSettings().article_images_enabled
     local content_parts = {}
 
-    -- Banner image rendered inside the HTML content
-    if article_images_enabled and self.article.image_path then
+    -- Banner image rendered inside the HTML content (only when supported & present)
+    if article_images_enabled and self.article.image_path
+    and Images.isSupportedImagePath(self.article.image_path)
+    and lfs.attributes(self.article.image_path, "mode") == "file" then
         local fname = self.article.image_path:match("([^/]+)$")
         if fname then
             table.insert(content_parts,
@@ -289,23 +278,19 @@ function ArticleReader:init()
     table.insert(content_parts, '<hr>')
 
     -- ── Body content ──────────────────────────────────────────────────────────
-    -- Use raw HTML content; fall back to wrapping full_text if content is empty.
+    -- Use raw HTML content; fall back to escaped paragraph-wrapped full_text.
     local body = self.article.content or ""
     if body == "" then
-        body = "<p>" .. (self.article.full_text or _("No content available.")) .. "</p>"
+        local fallback = escapeHtml(self.article.full_text or _("No content available."))
+        fallback = fallback:gsub("\n\n+", "</p><p>"):gsub("\n", "<br>")
+        body = "<p>" .. fallback .. "</p>"
     end
 
-    -- Remove any leading heading that duplicates the article title (we already
-    -- render it as <h1> in the header above).
     body = stripLeadingTitle(body, self.article.title)
 
-    -- Helper: escape Lua pattern special chars (used for URL/filename matching).
     local function escPat(s)
         return s:gsub("([%(%)%.%%%+%-%*%?%[%^%$])", "%%%1")
     end
-    -- Helper: remove <img> tags whose src starts with base_url.
-    -- Always uses prefix matching so query strings / variant suffixes are accepted.
-    -- max: maximum replacements (nil = unlimited).
     local function stripImgByBase(html, base_url, max)
         local ep = escPat(base_url)
         local r, n = html:gsub('<[Ii][Mm][Gg][^>]*[Ss][Rr][Cc]%s*=%s*"' .. ep .. '[^"]*"[^>]*/?>', "", max)
@@ -315,26 +300,38 @@ function ArticleReader:init()
     end
 
     if article_images_enabled then
-        -- Pass 1 (pre-localization): remove all size variants of the banner image.
-        -- Derives a URL stem by stripping the CDN dimension suffix ("-NNNxNNN") and
-        -- file extension so variants like "squeak3-640x427.jpg" and
-        -- "squeak3-1152x648.jpg" are both caught by the same prefix.
+        -- Pass 1 (pre-localization): remove size variants of the banner image.
         if self.article.image_url then
             local base = self.article.image_url:match("^([^?#]+)") or self.article.image_url
-            -- Try stripping "-NNNxNNN.ext" (e.g. Ars Technica CDN) first;
-            -- fall back to just stripping ".ext" (e.g. Hackaday "?w=800" style).
             local stem = base:match("^(.-)%-%d+x%d+%.[^./]+$")
                          or base:match("^(.+)%.[^./]+$")
             if stem and stem ~= "" then base = stem end
-            body = stripImgByBase(body, base)  -- no limit: removes all size variants
+            body = stripImgByBase(body, base)
         end
 
-        -- Strip explicit width/height/style attrs so CSS max-width takes effect,
-        -- then download remote images and rewrite src to local filenames.
-        body = Images.localizeImages(Images.constrainImages(body))
+        body = Images.constrainImages(body)
+        -- Only attempt remote image downloads when already online (avoids stalling offline on Kobo).
+        if body:find('src%s*=%s*["\']https?://') or body:find('src%s*=%s*["\']//') then
+            if NetworkMgr:isConnected() then
+                local failed_urls = Cache.loadFailedImages()
+                body = Images.localizeImages(body, {
+                    failed_urls = failed_urls,
+                    base_url    = self.article.link,
+                })
+                if self.article.content then
+                    self.article.content = Images.localizeImages(
+                        Images.constrainImages(self.article.content),
+                        { failed_urls = failed_urls, base_url = self.article.link }
+                    )
+                end
+                Cache.saveFailedImages(failed_urls)
+                if self.articles then
+                    Cache.saveArticles(self.articles)
+                end
+            end
+        end
 
-        -- Pass 2 (post-localization): strip by the local filename (safety net for
-        -- any variant that survived Pass 1 after URL rewriting).
+        -- Pass 2 (post-localization): strip duplicate banner by local filename.
         if self.article.image_path then
             local fname = self.article.image_path:match("([^/]+)$")
             if fname then
@@ -342,15 +339,22 @@ function ArticleReader:init()
             end
         end
 
-        -- Wrap <img> tags in tappable links for full-screen preview.
-        body = body:gsub('(<img[^>]*src%s*=%s*")([^"]+)("[^>]*/?>)',
-            function(pre, src, post)
-                return '<a class="img-link" href="quickrss-img:' .. src .. '">'
-                    .. pre .. src .. post .. '</a>'
+        -- Wrap local supported <img> tags in tappable links for full-screen preview.
+        body = body:gsub('(<[Ii][Mm][Gg][^>]*[Ss][Rr][Cc]%s*=%s*"([^"/]+)"[^>]*/?>)',
+            function(tag, src)
+                if Images.isSupportedImagePath(src) then
+                    return '<a class="img-link" href="quickrss-img:' .. src .. '">' .. tag .. '</a>'
+                end
+                return tag
+            end)
+        body = body:gsub("(<[Ii][Mm][Gg][^>]*[Ss][Rr][Cc]%s*=%s*'([^'/]+)'[^>]*/?>)",
+            function(tag, src)
+                if Images.isSupportedImagePath(src) then
+                    return '<a class="img-link" href="quickrss-img:' .. src .. '">' .. tag .. '</a>'
+                end
+                return tag
             end)
     else
-        -- Images disabled: strip all <img> tags (and stray </img> closers)
-        -- so they don't show as broken placeholders.
         body = body:gsub("<[Ii][Mm][Gg][^>]*/?>", "")
         body = body:gsub("</[Ii][Mm][Gg]%s*>", "")
     end
@@ -405,11 +409,12 @@ end
 
 function ArticleReader:onTapTitle()
     local ArticleMenu = require("modules/ui/article_menu")
-    ArticleMenu.show(self.article, self.articles, function()
+    local persist_list = self.all_articles or self.articles
+    ArticleMenu.show(self.article, persist_list, function()
         -- If the article was deleted, close the reader
         local found = false
-        if self.articles then
-            for _, a in ipairs(self.articles) do
+        if persist_list then
+            for _, a in ipairs(persist_list) do
                 if a == self.article then found = true; break end
             end
         end
@@ -443,12 +448,23 @@ function ArticleReader:_onLinkTapped(link)
 
     local img_file = link.uri:match("^quickrss%-img:(.+)$")
     if img_file then
+        -- Reject path traversal and unsupported/missing files.
+        if img_file:find("/", 1, true) or img_file:find("..", 1, true)
+        or not Images.isSupportedImagePath(img_file) then
+            return
+        end
         local path = IMAGE_DIR .. "/" .. img_file
-        UIManager:show(ImageViewer:new{
-            file           = path,
-            fullscreen     = true,
-            with_title_bar = false,
-        })
+        if lfs.attributes(path, "mode") ~= "file" then return end
+        local ok, viewer = pcall(function()
+            return ImageViewer:new{
+                file           = path,
+                fullscreen     = true,
+                with_title_bar = false,
+            }
+        end)
+        if ok and viewer then
+            UIManager:show(viewer)
+        end
         return
     end
 
@@ -465,12 +481,18 @@ function ArticleReader:_showLinkMenu(url)
         buttons = {
             {{ text = Icons.COPY .. "  " .. _("Copy Link"), callback = function()
                 UIManager:close(dialog)
-                Device.input.setClipboardText(url)
-                UIManager:show(Notification:new{
-                    text = _("Link copied to clipboard"),
-                })
+                if Device:hasClipboard() then
+                    Device.input.setClipboardText(url)
+                    UIManager:show(Notification:new{
+                        text = _("Link copied to clipboard"),
+                    })
+                else
+                    UIManager:show(Notification:new{
+                        text = _("Clipboard not available on this device"),
+                    })
+                end
             end }},
-            {{ text = Icons.INFO .. "  " .. _("Show QR Code"), callback = function()
+            {{ text = Icons.QRCODE .. "  " .. _("Show QR Code"), callback = function()
                 UIManager:close(dialog)
                 UIManager:show(QRMessage:new{
                     text   = url,
@@ -486,11 +508,7 @@ end
 function ArticleReader:_showTextMenu(text)
     if not text or text == "" then return end
     local dialog
-    -- Truncate display title to keep the dialog tidy
-    local display = text
-    if #display > 80 then
-        display = display:sub(1, 77) .. "…"
-    end
+    local display = TextUtil.truncUtf8(text, 80)
     dialog = ButtonDialog:new{
         title = display,
         title_face = Font:getFace("cfont", 14),
@@ -498,10 +516,16 @@ function ArticleReader:_showTextMenu(text)
             {
                 { text = Icons.COPY .. "  " .. _("Copy"), callback = function()
                     UIManager:close(dialog)
-                    Device.input.setClipboardText(text)
-                    UIManager:show(Notification:new{
-                        text = _("Copied to clipboard"),
-                    })
+                    if Device:hasClipboard() then
+                        Device.input.setClipboardText(text)
+                        UIManager:show(Notification:new{
+                            text = _("Copied to clipboard"),
+                        })
+                    else
+                        UIManager:show(Notification:new{
+                            text = _("Clipboard not available on this device"),
+                        })
+                    end
                 end },
                 { text = Icons.DICT .. "  " .. _("Dictionary"), callback = function()
                     UIManager:close(dialog)
@@ -541,12 +565,32 @@ function ArticleReader:_lookupText(text)
     end
 end
 
+function ArticleReader:onNextPage()
+    local html_widget = self.layout_group and self.layout_group[self.scroll_idx]
+    if html_widget and html_widget.onScrollDown then
+        html_widget:onScrollDown()
+        return true
+    end
+    return false
+end
+
+function ArticleReader:onPrevPage()
+    local html_widget = self.layout_group and self.layout_group[self.scroll_idx]
+    if html_widget and html_widget.onScrollUp then
+        html_widget:onScrollUp()
+        return true
+    end
+    return false
+end
+
 function ArticleReader:onClose()
     UIManager:close(self)
-    -- Full e-ink flash so the feed list underneath redraws without ghosting.
-    UIManager:setDirty(nil, "full")
-    if not self._navigating and self.on_close then
-        self.on_close()
+    if not self._navigating then
+        -- Full e-ink flash so the feed list underneath redraws without ghosting.
+        UIManager:setDirty(nil, "full")
+        if self.on_close then
+            self.on_close()
+        end
     end
 end
 
@@ -580,14 +624,18 @@ function ArticleReader:_navigateTo(new_idx)
         return
     end
     local target = self.articles[new_idx]
-    target.read = true  -- mark on shared object; saved when user exits reader
-    self._navigating = true  -- suppress on_close callback
+    if not target.read then
+        target.read = true
+        Cache.saveArticles(self.all_articles or self.articles)
+    end
+    self._navigating = true
     UIManager:close(self)
     UIManager:show(ArticleReader:new{
         article       = target,
         articles      = self.articles,
+        all_articles  = self.all_articles,
         article_index = new_idx,
-        on_close      = self.on_close,  -- pass through
+        on_close      = self.on_close,
     })
 end
 

@@ -1,12 +1,19 @@
 -- QuickRSS: Article Cache
--- Persists the last-fetched article list to disk so the plugin opens
--- instantly without a network round-trip.
+-- Persists the last-fetched article list, per-feed HTTP validators (ETag /
+-- Last-Modified), dismissed links, and temporary negative-cache entries for
+-- failing image URLs so refreshes are fast and incremental.
 --
 -- Public API:
---   Cache.loadArticles(max_age_days)    → articles table (empty if stale or missing)
---   Cache.saveArticles(articles)        persists articles + last_fetched_at timestamp
---   Cache.clearCache()                  wipes articles, timestamp, and all images
---   Cache.cleanOrphanedImages(articles) deletes cached images not in article list
+--   Cache.loadArticles(max_age_days)     → articles table
+--   Cache.saveArticles(articles)         persists articles (preserving fetched_at)
+--   Cache.clearCache()                   wipes non-saved articles, meta, and images
+--   Cache.loadDismissed()                → dismissed link set
+--   Cache.saveDismissed(dismissed)       persists dismissed link set
+--   Cache.loadFeedMeta()                 → { [url] = { etag, last_modified, last_fetched_at } }
+--   Cache.saveFeedMeta(meta)             persists per-feed HTTP metadata
+--   Cache.loadFailedImages()             → { [url] = timestamp } (pruned)
+--   Cache.saveFailedImages(failed)       persists failed image URLs (pruned)
+--   Cache.cleanOrphanedImages(articles)  deletes unreferenced and .tmp files
 
 local DataStorage = require("datastorage")
 local Images      = require("modules/data/images")
@@ -44,7 +51,7 @@ function Cache.loadArticles(max_age_days)
 end
 
 -- Persists articles to disk.  Stamps any article that lacks a fetched_at
--- timestamp with the current time (new articles from this fetch cycle).
+-- timestamp with the current time, preserving original fetched_at on others.
 function Cache.saveArticles(articles)
     local now = os.time()
     for _, art in ipairs(articles) do
@@ -57,8 +64,28 @@ function Cache.saveArticles(articles)
         :flush()
 end
 
--- Wipes the article cache and all cached images, preserving saved articles.
--- After this call loadArticles() returns only saved articles until the next fetch.
+-- Collect filenames still referenced by an article list (thumbnails + inline).
+local function collectLiveImages(articles)
+    local live = {}
+    for _, art in ipairs(articles) do
+        if art.image_path then
+            local fname = art.image_path:match("([^/]+)$")
+            if fname then live[fname] = true end
+        end
+        if art.content then
+            for fname in art.content:gmatch('[Ss][Rr][Cc]%s*=%s*"([^"/]+)"') do
+                live[fname] = true
+            end
+            for fname in art.content:gmatch("[Ss][Rr][Cc]%s*=%s*'([^'/]+)'") do
+                live[fname] = true
+            end
+        end
+    end
+    return live
+end
+
+-- Wipes the article cache, feed validators, failed-image cache, dismissed set,
+-- and all unreferenced cached images while preserving saved articles.
 function Cache.clearCache()
     local all = settings():readSetting("articles") or {}
     local saved = {}
@@ -71,43 +98,17 @@ function Cache.clearCache()
     settings()
         :saveSetting("articles", #saved > 0 and saved or nil)
         :saveSetting("dismissed", nil)
+        :saveSetting("feed_meta", nil)
+        :saveSetting("failed_images", nil)
         :flush()
     -- Reset the in-memory handle so next load re-reads from disk cleanly
     _settings = nil
 
-    -- Build set of image files still needed by saved articles
-    local keep = {}
-    for _, art in ipairs(saved) do
-        if art.image_path then
-            local fname = art.image_path:match("([^/]+)$")
-            if fname then keep[fname] = true end
-        end
-        if art.content then
-            for fname in art.content:gmatch('[Ss][Rr][Cc]%s*=%s*"([^"/]+)"') do
-                keep[fname] = true
-            end
-            for fname in art.content:gmatch("[Ss][Rr][Cc]%s*=%s*'([^'/]+)'") do
-                keep[fname] = true
-            end
-        end
-    end
-
-    local ok = lfs.attributes(IMAGE_DIR, "mode") == "directory"
-    if not ok then return saved end
-    for fname in lfs.dir(IMAGE_DIR) do
-        if fname ~= "." and fname ~= ".." and not keep[fname] then
-            local path = IMAGE_DIR .. "/" .. fname
-            local removed, err = os.remove(path)
-            if not removed then
-                logger.warn("QuickRSS: could not remove cached image:", path, err)
-            end
-        end
-    end
+    Cache.cleanOrphanedImages(saved)
     return saved
 end
 
--- Returns the set of dismissed article links (articles the user deleted after
--- reading).  These are excluded from future fetches so they don't reappear.
+-- Returns the set of dismissed article links.
 function Cache.loadDismissed()
     return settings():readSetting("dismissed") or {}
 end
@@ -119,33 +120,53 @@ function Cache.saveDismissed(dismissed)
         :flush()
 end
 
--- Deletes image files in IMAGE_DIR that are not referenced by any article.
--- Called after every fetch so the image cache doesn't grow unboundedly.
-function Cache.cleanOrphanedImages(articles)
-    -- Build a set of filenames still in use (thumbnails + inline images)
-    local live = {}
-    for _, art in ipairs(articles) do
-        if art.image_path then
-            local fname = art.image_path:match("([^/]+)$")
-            if fname then live[fname] = true end
-        end
-        -- Inline images already localized into content HTML
-        if art.content then
-            for fname in art.content:gmatch('[Ss][Rr][Cc]%s*=%s*"([^"/]+)"') do
-                live[fname] = true
-            end
-            for fname in art.content:gmatch("[Ss][Rr][Cc]%s*=%s*'([^'/]+)'") do
-                live[fname] = true
-            end
+-- Returns per-feed HTTP metadata (etag, last_modified, last_fetched_at).
+function Cache.loadFeedMeta()
+    return settings():readSetting("feed_meta") or {}
+end
+
+-- Persists per-feed HTTP metadata.
+function Cache.saveFeedMeta(meta)
+    settings()
+        :saveSetting("feed_meta", meta)
+        :flush()
+end
+
+local function pruneFailedMap(map, ttl)
+    local now = os.time()
+    local kept = {}
+    if type(map) ~= "table" then return kept end
+    for url, ts in pairs(map) do
+        if type(url) == "string" and type(ts) == "number" and (now - ts) < ttl then
+            kept[url] = ts
         end
     end
+    return kept
+end
 
-    -- Walk IMAGE_DIR and remove anything not in the live set
+-- Returns map of recently failed image URLs → timestamp (expired entries pruned).
+function Cache.loadFailedImages()
+    local raw = settings():readSetting("failed_images") or {}
+    return pruneFailedMap(raw, Images.FAILED_IMAGE_TTL)
+end
+
+-- Persists map of recently failed image URLs (expired entries pruned).
+function Cache.saveFailedImages(failed)
+    local pruned = pruneFailedMap(failed, Images.FAILED_IMAGE_TTL)
+    settings()
+        :saveSetting("failed_images", next(pruned) and pruned or nil)
+        :flush()
+end
+
+-- Deletes image files in IMAGE_DIR not referenced by any article (and stale .tmp files).
+function Cache.cleanOrphanedImages(articles)
+    local live = collectLiveImages(articles or {})
     local ok = lfs.attributes(IMAGE_DIR, "mode") == "directory"
     if not ok then return end
 
     for fname in lfs.dir(IMAGE_DIR) do
-        if fname ~= "." and fname ~= ".." and not live[fname] then
+        if fname ~= "." and fname ~= ".."
+        and (fname:match("%.tmp$") or not live[fname]) then
             local path = IMAGE_DIR .. "/" .. fname
             local removed, err = os.remove(path)
             if removed then

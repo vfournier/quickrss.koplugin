@@ -254,7 +254,7 @@ local xmlParser = function(handler)
                 end
                 if self._handler.comment then
                     text = self:_parseEntities(self:_stripWS(text))
-                    self._handler:comment(text,next,match,endmatch)
+                    self._handler:comment(text,nil,match,endmatch)
                 end
             elseif string.sub(tagstr,1,8) == "!DOCTYPE" then
                 -- DTD
@@ -289,10 +289,10 @@ local xmlParser = function(handler)
                         end
                     end
                     extstart,extend,endt2 = string.find(str,self._TAGEXT,endmatch+1)
-                    tagstr = tagstr .. string.sub(str,endmatch,extend-1)
-                    if not match then
+                    if not extstart then
                         self:_err(self._errstr.xmlErr,pos)
                     end
+                    tagstr = tagstr .. string.sub(str,endmatch,extend-1)
                     endmatch = extend
                 end
 
@@ -418,11 +418,7 @@ local xmlParser = function(handler)
 
     obj._parseEntities = function(self,s)
         if self.options.expandEntities then
-            --for k,v in self._ENTITIES do
-            for k,v in pairs(self._ENTITIES) do
-                --print (k, v)
-                s = string.gsub(s,k,v)
-            end
+            s = require("modules/data/text_util").decodeEntities(s)
         end
         return s
     end

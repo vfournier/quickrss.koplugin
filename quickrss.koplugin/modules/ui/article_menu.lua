@@ -10,18 +10,20 @@
 
 local ButtonDialog   = require("ui/widget/buttondialog")
 local Cache          = require("modules/data/cache")
+local ConfirmBox     = require("ui/widget/confirmbox")
 local Device         = require("device")
 local Font           = require("ui/font")
 local Icons          = require("modules/ui/icons")
 local Notification   = require("ui/widget/notification")
 local QRMessage      = require("ui/widget/qrmessage")
 local TextBoxWidget  = require("ui/widget/textboxwidget")
+local TextUtil       = require("modules/data/text_util")
 local UIManager      = require("ui/uimanager")
 local VerticalGroup  = require("ui/widget/verticalgroup")
 local VerticalSpan   = require("ui/widget/verticalspan")
 local _              = require("gettext")
 
-local Screen = require("device").screen
+local Screen = Device.screen
 
 local ArticleMenu = {}
 
@@ -30,64 +32,90 @@ function ArticleMenu.show(article, articles, on_change)
     if article.source and article.source ~= "" then
         table.insert(meta_parts, article.source)
     end
-    if article.date and article.date ~= "" then
-        local d = article.date:match("%a+,%s+(%d+%s+%a+%s+%d+)")
-            or article.date:match("(%d%d%d%d%-%d%d%-%d%d)")
-            or article.date
-        table.insert(meta_parts, d)
+    local fmt_date = TextUtil.formatDate(article.date)
+    if fmt_date then
+        table.insert(meta_parts, fmt_date)
     end
-    local dialog
-    dialog = ButtonDialog:new{
-        title = article.title,
-        use_info_style = false,
-        buttons = {
-            {{ text = Icons.SAVE .. "  " .. (article.saved and _("Unsave Article") or _("Save Article")), callback = function()
-                UIManager:close(dialog)
-                article.saved = not article.saved
-                Cache.saveArticles(articles)
-                if on_change then on_change() end
-            end }},
-            {{ text = Icons.COPY .. "  " .. _("Copy Link"), callback = function()
-                UIManager:close(dialog)
-                if article.link and article.link ~= "" then
+
+    local function doDelete()
+        if articles then
+            for i = #articles, 1, -1 do
+                if articles[i] == article then
+                    table.remove(articles, i)
+                    break
+                end
+            end
+            if not article.saved and article.link and article.link ~= "" then
+                local dismissed = Cache.loadDismissed()
+                dismissed[article.link] = true
+                Cache.saveDismissed(dismissed)
+            end
+            Cache.saveArticles(articles)
+            Cache.cleanOrphanedImages(articles)
+        end
+        if on_change then on_change() end
+    end
+
+    local buttons = {
+        {{ text = Icons.SAVE .. "  " .. (article.saved and _("Unsave Article") or _("Save Article")), callback = function()
+            UIManager:close(dialog)
+            article.saved = not article.saved
+            if articles then Cache.saveArticles(articles) end
+            if on_change then on_change() end
+        end }},
+        {{ text = Icons.COPY .. "  " .. _("Copy Link"), callback = function()
+            UIManager:close(dialog)
+            if article.link and article.link ~= "" then
+                if Device:hasClipboard() then
                     Device.input.setClipboardText(article.link)
                     UIManager:show(Notification:new{
                         text = _("Link copied to clipboard"),
                     })
-                end
-            end }},
-            {{ text = Icons.INFO .. "  " .. _("Show QR Code"), callback = function()
-                UIManager:close(dialog)
-                if article.link and article.link ~= "" then
-                    UIManager:show(QRMessage:new{
-                        text   = article.link,
-                        width  = Screen:getWidth(),
-                        height = Screen:getHeight(),
+                else
+                    UIManager:show(Notification:new{
+                        text = _("Clipboard not available on this device"),
                     })
                 end
-            end }},
-            {{ text = Icons.BOOK .. "  " .. (article.read and _("Mark as Unread") or _("Mark as Read")), callback = function()
-                UIManager:close(dialog)
-                article.read = not article.read
-                Cache.saveArticles(articles)
-                if on_change then on_change() end
-            end }},
-            {{ text = Icons.CLEAR .. "  " .. _("Delete From Cache"), callback = function()
-                UIManager:close(dialog)
-                for i = #articles, 1, -1 do
-                    if articles[i] == article then
-                        table.remove(articles, i)
-                        break
-                    end
-                end
-                if article.image_path then
-                    os.remove(article.image_path)
-                end
-                Cache.saveArticles(articles)
-                Cache.cleanOrphanedImages(articles)
-                if on_change then on_change() end
-            end }},
-        },
+            end
+        end }},
+        {{ text = Icons.QRCODE .. "  " .. _("Show QR Code"), callback = function()
+            UIManager:close(dialog)
+            if article.link and article.link ~= "" then
+                UIManager:show(QRMessage:new{
+                    text   = article.link,
+                    width  = Screen:getWidth(),
+                    height = Screen:getHeight(),
+                })
+            end
+        end }},
+        {{ text = Icons.BOOK .. "  " .. (article.read and _("Mark as Unread") or _("Mark as Read")), callback = function()
+            UIManager:close(dialog)
+            article.read = not article.read
+            if articles then Cache.saveArticles(articles) end
+            if on_change then on_change() end
+        end }},
+    }
+
+    if articles then
+        table.insert(buttons, {{ text = Icons.CLEAR .. "  " .. _("Delete From Cache"), callback = function()
+            UIManager:close(dialog)
+            if article.saved then
+                UIManager:show(ConfirmBox:new{
+                    text = _("Delete this saved article from cache?"),
+                    ok_text = _("Delete"),
+                    ok_callback = doDelete,
+                })
+            else
+                doDelete()
+            end
+        end }})
+    end
+
+    local dialog
+    dialog = ButtonDialog:new{
+        title = article.title,
+        use_info_style = false,
+        buttons = buttons,
     }
     local extra = VerticalGroup:new{ align = "left" }
     if #meta_parts > 0 then

@@ -241,7 +241,7 @@ local function simpleTreeHandler()
         --Tabela que representa a tag na qual a tag
         --atual está contida.
         local prev = self.stack[#self.stack-1]
-        if not prev[t] then
+        if not prev or not prev[t] then
             error("XML Error - Unmatched Tag ["..s..":"..t.."]\n")
         end
         if prev == self.root then
@@ -250,18 +250,11 @@ local function simpleTreeHandler()
         end
 
         local firstKey = getFirstKey(current)
-        --Se a primeira chave da tabela que representa
-        --a tag  atual não possui nenhum elemento,
-        --é porque não há nenhum valor associado à tag
-        -- (como nos casos de tags automaticamente fechadas como <senha />).
-        --Assim, atribui uma string vazia a mesma para
-        --que seja retornado vazio no lugar da tag e não
-        --uma tabela. Retornando uma string vazia
-        --simplifica para as aplicações NCLua
-        --para imprimir tal valor.
         if firstKey == nil then
-           current[t] = ""
-           prev[t] = ""
+            current[t] = ""
+            if type(prev[t]) == "table" and #prev[t] == 1 then
+                prev[t] = ""
+            end
         end
 
         table.remove(self.stack)

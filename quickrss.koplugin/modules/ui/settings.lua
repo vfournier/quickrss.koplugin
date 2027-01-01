@@ -27,7 +27,7 @@ local _               = require("gettext")
 
 local Screen = Device.screen
 
-local DEFAULT_FT_URL = "https://ftr.fivefilters.net/makefulltextfeed.php"
+local DEFAULT_FT_URL = Config.DEFAULT_FT_URL
 local PAD        = SR.PAD
 local ROW_H      = SR.ROW_H
 local VALUE_FACE = SR.VALUE_FACE
@@ -209,7 +209,7 @@ function SettingsUI:_openAgeSpin()
         value_max       = 365,
         value_step      = 1,
         value_hold_step = 7,
-        default_value   = 30,
+        default_value   = 10,
         callback = function(spin)
             self.s.max_cache_age_days = spin.value
             Config.saveArticleSettings(self.s)

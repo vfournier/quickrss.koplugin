@@ -24,6 +24,7 @@ local Parser          = require("modules/data/parser")
 local Size            = require("ui/size")
 local T               = require("ffi/util").template
 local TextBoxWidget   = require("ui/widget/textboxwidget")
+local TextUtil        = require("modules/data/text_util")
 local TextWidget      = require("ui/widget/textwidget")
 local TitleBar        = require("ui/widget/titlebar")
 local UIManager       = require("ui/uimanager")
@@ -31,37 +32,7 @@ local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
 local _               = require("gettext")
 
--- ── Date-based sort helper ──────────────────────────────────────────────────
--- Month abbreviation → number lookup for RSS pubDate parsing.
-local MONTHS = {
-    Jan=1, Feb=2, Mar=3, Apr=4, May=5, Jun=6,
-    Jul=7, Aug=8, Sep=9, Oct=10, Nov=11, Dec=12,
-}
-
--- Parse an RSS pubDate or Atom ISO-8601 date string into a Unix timestamp.
--- Returns nil for unparseable / missing dates.
-local function parseDate(raw)
-    if not raw or raw == "" then return nil end
-    -- Atom ISO-8601: "2026-03-01T12:00:00Z" or "2026-03-01T12:00:00+00:00"
-    local y, m, d, H, M, S = raw:match("(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
-    if y then
-        return os.time{ year=tonumber(y), month=tonumber(m), day=tonumber(d),
-                         hour=tonumber(H), min=tonumber(M), sec=tonumber(S) }
-    end
-    -- RSS pubDate: "Mon, 01 Mar 2026 12:00:00 +0000"
-    d, m, y, H, M, S = raw:match("(%d+)%s+(%a+)%s+(%d%d%d%d)%s+(%d%d):(%d%d):(%d%d)")
-    if d and MONTHS[m] then
-        return os.time{ year=tonumber(y), month=MONTHS[m], day=tonumber(d),
-                         hour=tonumber(H), min=tonumber(M), sec=tonumber(S) }
-    end
-    -- Date-only fallback: "2026-03-01"
-    y, m, d = raw:match("(%d%d%d%d)%-(%d%d)%-(%d%d)")
-    if y then
-        return os.time{ year=tonumber(y), month=tonumber(m), day=tonumber(d),
-                         hour=0, min=0, sec=0 }
-    end
-    return nil
-end
+local parseDate = TextUtil.parseDate
 
 -- Sort articles newest-first by parsed date.  Articles without a parseable
 -- date keep their original (fetch) order, placed after all dated articles.
@@ -255,64 +226,112 @@ function QuickRSSUI:_loadFromCache()
 end
 
 -- Fetch all configured feeds, save to cache, and repopulate the list.
--- Triggered by the ↻ button in the title bar.
 function QuickRSSUI:_fetch()
+    if self._fetching then return end
+    self._fetching = true
+
     self:_showStatus(_("Loading…"))
-    -- Force an immediate screen flush so "Loading…" is visible before the
-    -- blocking HTTP calls begin (setDirty alone won't repaint until the
-    -- main loop regains control, which never happens mid-fetch).
     UIManager:forceRePaint()
 
-    -- Install custom DNS resolver if enabled (bypasses broken system DNS
-    -- on some e-readers).  Uninstalled in both success and error callbacks.
     local dns_active = Config.getArticleSettings().custom_dns
     if dns_active then
         require("modules/lib/dns").install()
     end
 
+    local function cleanupDns()
+        if dns_active then
+            require("modules/lib/dns").uninstall()
+            dns_active = false
+        end
+    end
+
     local feeds = Config.getFeeds()
 
-    -- Build a lookup of previously cached articles so the parser can skip
-    -- FiveFilters for articles it already enriched, and we can skip
-    -- thumbnail/inline-image downloads for articles already processed.
-    local old_articles = Cache.loadArticles(999999)  -- ignore age
+    -- Load full cache (0 = ignore age) so we preserve saved articles, read state,
+    -- fetched_at timestamps, full-text markers, and localized HTML across fetches.
+    local old_articles = Cache.loadArticles(0)
     local cached_by_link = {}
+    local old_saved_list = {}
     for _, art in ipairs(old_articles) do
         if art.link and art.link ~= "" then
             cached_by_link[art.link] = art
         end
+        if art.saved then
+            table.insert(old_saved_list, art)
+        end
     end
+    local feed_meta = Cache.loadFeedMeta()
+    local failed_urls = Cache.loadFailedImages()
 
     Parser.fetchAll(
         feeds,
-        function(articles, errors)
-            -- Guard: if the user closed the UI while fetching, bail out.
-            -- The cache is still saved so the next open picks up results.
+        function(articles, errors, stats)
             local AR = require("modules/data/images")
             local img_settings = Config.getArticleSettings()
+            stats = stats or {}
 
-            -- Carry over image_path from cached articles so we don't
-            -- re-download thumbnails that are already on disk.
-            -- Verify the file still exists — if it was deleted (e.g. by
-            -- cleanOrphanedImages after an images-off fetch cycle), skip
-            -- the carry-over so the image gets re-downloaded.
+            -- Carry over existing thumbnail paths (and preserve state for safety).
             for _, art in ipairs(articles) do
-                local cached = cached_by_link[art.link]
-                if cached and cached.image_path
-                and lfs.attributes(cached.image_path, "mode") == "file" then
-                    art.image_path = cached.image_path
+                local cached = (art.link ~= "") and cached_by_link[art.link]
+                if cached then
+                    if cached.image_path
+                    and AR.isSupportedImagePath(cached.image_path)
+                    and lfs.attributes(cached.image_path, "mode") == "file" then
+                        art.image_path = cached.image_path
+                    end
+                    if cached.read  then art.read  = true end
+                    if cached.saved then art.saved = true end
+                    if cached.fetched_at then art.fetched_at = cached.fetched_at end
                 end
             end
 
-            -- Force GC to close lingering SSL sockets from feed fetching
-            -- and full-text enrichment.  On e-readers the file descriptor
-            -- limit is low; without this, DNS lookups can fail with
-            -- "No address associated with hostname" for later requests.
+            -- Also preserve any read/saved flags mutated in-memory during this session
+            local mem_read, mem_saved = {}, {}
+            for _, art in ipairs(self.articles) do
+                if art.link and art.link ~= "" then
+                    if art.read  then mem_read[art.link]  = true end
+                    if art.saved then mem_saved[art.link] = true end
+                end
+            end
+            for _, art in ipairs(articles) do
+                if art.link and art.link ~= "" then
+                    if mem_read[art.link]  then art.read  = true end
+                    if mem_saved[art.link] then art.saved = true end
+                end
+            end
+
+            -- Re-attach saved articles that aged out of their RSS feeds so they
+            -- survive refreshes (and keep their cached images alive!).
+            local present_links = {}
+            for _, art in ipairs(articles) do
+                if art.link and art.link ~= "" then
+                    present_links[art.link] = true
+                end
+            end
+            for _, s_art in ipairs(old_saved_list) do
+                if s_art.link and s_art.link ~= "" and not present_links[s_art.link] then
+                    table.insert(articles, s_art)
+                    present_links[s_art.link] = true
+                end
+            end
+
+            -- Filter out dismissed articles (saved articles are always kept).
+            local dismissed = Cache.loadDismissed()
+            if next(dismissed) then
+                local kept = {}
+                for _, art in ipairs(articles) do
+                    if art.saved or not (art.link and dismissed[art.link]) then
+                        table.insert(kept, art)
+                    end
+                end
+                articles = kept
+            end
+
             collectgarbage("collect")
 
+            local img_ok, img_failed, img_skipped = 0, 0, 0
+
             if img_settings.thumbnails_enabled then
-                -- Download thumbnails only for NEW articles (have image_url
-                -- but no image_path yet from the cache merge above).
                 local thumb_todo = {}
                 for _, art in ipairs(articles) do
                     if art.image_url and not art.image_path then
@@ -320,21 +339,28 @@ function QuickRSSUI:_fetch()
                     end
                 end
                 if #thumb_todo > 0 then
-                    local thumb_msg = _("Downloading thumbnails… (%1/%2)")
+                    local thumb_msg = _("Downloading thumbnails… (%1/%2)\n%3")
                     for j, art in ipairs(thumb_todo) do
-                        if not self._closed and (j == 1 or j % 5 == 0 or j == #thumb_todo) then
-                            self:_showStatus(T(thumb_msg, j, #thumb_todo))
+                        if not self._closed then
+                            self:_showStatus(T(thumb_msg, j, #thumb_todo,
+                                TextUtil.truncUtf8(art.title or "", 36)))
                             UIManager:forceRePaint()
                         end
-                        local fname = AR.downloadImage(art.image_url)
+                        local fname, reason = AR.downloadImage(art.image_url, {
+                            failed_urls = failed_urls,
+                            base_url    = art.link,
+                        })
                         if fname then
                             art.image_path = AR.IMAGE_DIR .. "/" .. fname
+                            if reason ~= "cache_hit" then img_ok = img_ok + 1 end
+                        elseif reason == "skipped_failed" then
+                            img_skipped = img_skipped + 1
+                        else
+                            img_failed = img_failed + 1
                         end
                     end
                 end
             else
-                -- Thumbnails disabled: clear image_path so article_item
-                -- doesn't render stale thumbnails.
                 for _, art in ipairs(articles) do
                     art.image_path = nil
                 end
@@ -343,96 +369,102 @@ function QuickRSSUI:_fetch()
             collectgarbage("collect")
 
             if img_settings.article_images_enabled then
-                -- Pre-download inline images only for articles that still have
-                -- remote URLs in their content (skip already-localized ones).
                 local img_arts = {}
                 for _, art in ipairs(articles) do
                     if art.content
                     and art.content:find("<[Ii][Mm][Gg]")
-                    and art.content:find('src%s*=%s*["\']https?://') then
+                    and (art.content:find('src%s*=%s*["\']https?://')
+                      or art.content:find('src%s*=%s*["\']//')) then
                         table.insert(img_arts, art)
                     end
                 end
                 if #img_arts > 0 then
-                    local img_msg = _("Caching inline images… (%1/%2)")
+                    local img_msg = _("Caching inline images… (%1/%2)\n%3")
                     for j, art in ipairs(img_arts) do
-                        if not self._closed and (j == 1 or j % 5 == 0 or j == #img_arts) then
-                            self:_showStatus(T(img_msg, j, #img_arts))
+                        if not self._closed then
+                            self:_showStatus(T(img_msg, j, #img_arts,
+                                TextUtil.truncUtf8(art.title or "", 36)))
                             UIManager:forceRePaint()
                         end
-                        art.content = AR.localizeImages(AR.constrainImages(art.content))
+                        local localized, lstats = AR.localizeImages(
+                            AR.constrainImages(art.content),
+                            { failed_urls = failed_urls, base_url = art.link }
+                        )
+                        art.content = localized
+                        if lstats then
+                            img_ok      = img_ok + (lstats.ok or 0)
+                            img_failed  = img_failed + (lstats.failed or 0)
+                            img_skipped = img_skipped + (lstats.skipped or 0)
+                        end
                     end
                 end
             end
 
             sortByDate(articles)
+            Cache.saveFeedMeta(feed_meta)
+            Cache.saveFailedImages(failed_urls)
             Cache.cleanOrphanedImages(articles)
             Cache.saveArticles(articles)
 
-            if dns_active then
-                require("modules/lib/dns").uninstall()
-            end
+            cleanupDns()
+            self._fetching = false
 
-            -- If the UI was closed mid-fetch, don't touch the widget tree.
             if self._closed then return end
 
             if #articles == 0 then
                 self:_showStatus(_("No articles found.\nCheck your feeds."))
             else
-                -- Preserve read and saved state from old articles
-                local old_read  = {}
-                local old_saved = {}
-                for _, art in ipairs(self.articles) do
-                    if art.link then
-                        if art.read  then old_read[art.link]  = true end
-                        if art.saved then old_saved[art.link] = true end
-                    end
-                end
-                for _, art in ipairs(articles) do
-                    if old_read[art.link]  then art.read  = true end
-                    if old_saved[art.link] then art.saved = true end
-                end
-                -- Filter out dismissed articles (but keep saved ones)
-                local dismissed = Cache.loadDismissed()
-                if next(dismissed) then
-                    local kept = {}
-                    for _, art in ipairs(articles) do
-                        if art.saved or not (art.link and dismissed[art.link]) then
-                            table.insert(kept, art)
-                        end
-                    end
-                    articles = kept
-                end
-                Cache.saveArticles(articles)
                 self.articles = articles
                 self:_applyFilter()
 
-                -- Notify about partial failures (some feeds succeeded, some didn't)
+                local summary_parts = {}
+                if (stats.feeds_304 or 0) > 0 then
+                    table.insert(summary_parts, T(_("%1 unchanged"), stats.feeds_304))
+                end
+                if (stats.ft_ok or 0) + (stats.ft_direct or 0) > 0 then
+                    table.insert(summary_parts, T(_("%1 full-text"), (stats.ft_ok or 0) + (stats.ft_direct or 0)))
+                end
+                if (stats.ft_failed or 0) > 0 then
+                    table.insert(summary_parts, T(_("%1 full-text failed"), stats.ft_failed))
+                end
+                if img_failed > 0 then
+                    table.insert(summary_parts, T(_("%1 images failed"), img_failed))
+                end
                 if errors and #errors > 0 then
+                    table.insert(summary_parts, T(_("%1 feed(s) failed"), #errors))
+                end
+                if #summary_parts > 0 then
                     local Notification = require("ui/widget/notification")
                     UIManager:show(Notification:new{
-                        text = T(_("%1 feed(s) failed to load"), #errors),
+                        text = table.concat(summary_parts, " · "),
                     })
                 end
             end
         end,
         function(err)
-            if dns_active then
-                require("modules/lib/dns").uninstall()
-            end
+            cleanupDns()
+            self._fetching = false
             if not self._closed then
                 self:_showStatus(T(_("Could not load feeds:\n%1"), err))
             end
         end,
         function(name, i, total)
-            self:_showStatus(T(_("Fetching %1…\n(%2 of %3)"), name, i, total))
-            UIManager:forceRePaint()
+            if not self._closed then
+                self:_showStatus(T(_("Fetching %1…\n(%2 of %3)"), name, i, total))
+                UIManager:forceRePaint()
+            end
         end,
         function(msg)
-            self:_showStatus(msg)
-            UIManager:forceRePaint()
+            if not self._closed then
+                self:_showStatus(msg)
+                UIManager:forceRePaint()
+            end
         end,
-        cached_by_link
+        cached_by_link,
+        {
+            feed_meta       = feed_meta,
+            cached_articles = old_articles,
+        }
     )
 end
 
@@ -573,7 +605,6 @@ function QuickRSSUI:_clearReadArticles()
             for _, art in ipairs(self.articles) do
                 if art.read and not art.saved and art.link then
                     dismissed[art.link] = true
-                    if art.image_path then os.remove(art.image_path) end
                 else
                     table.insert(kept, art)
                 end
@@ -607,9 +638,7 @@ function QuickRSSUI:_deleteSavedArticles()
         ok_callback = function()
             local kept = {}
             for _, art in ipairs(self.articles) do
-                if art.saved then
-                    if art.image_path then os.remove(art.image_path) end
-                else
+                if not art.saved then
                     table.insert(kept, art)
                 end
             end
@@ -646,8 +675,10 @@ end
 
 -- Show a brief about dialog.
 function QuickRSSUI:_openAbout()
+    local ok, meta = pcall(require, "_meta")
+    local version = (ok and meta and meta.version) or "0.2.1"
     UIManager:show(InfoMessage:new{
-        text = "QuickRSS v0.2.1\n"
+        text = "QuickRSS v" .. version .. "\n"
             .. "by qewer33\n\n"
             .. "A fast, standalone RSS reader for KOReader.\n\n"
             .. "Feeds are stored in quickrss/feeds.opml in your KOReader "
@@ -838,37 +869,44 @@ function QuickRSSUI:_populateItems()
             art_settings = art_settings,
             -- Tap opens the article in the HTML reader.
             callback = function(article)
+                local marked_read = false
                 if not article.read then
                     article.read = true
+                    marked_read = true
                     Cache.saveArticles(self.articles)
-                    if self.filter_unread then
-                        self:_applyFilter(true)
-                    else
-                        self:_populateItems()
-                    end
                 end
                 local InfoMessage = require("ui/widget/infomessage")
                 local msg = InfoMessage:new{
-                    text = _("Opening ") .. article.title,
+                    text = _("Opening ") .. (article.title or ""),
                     timeout = 30,
                 }
                 UIManager:show(msg)
                 UIManager:nextTick(function()
                     local ArticleReader = require("modules/ui/article_reader")
-                    UIManager:show(ArticleReader:new{
-                        article       = article,
-                        articles      = articles,
-                        article_index = i,
-                        on_close      = function()
-                            Cache.saveArticles(self.articles)
-                            if self.filter_unread then
-                                self:_applyFilter(true)
-                            else
-                                self:_populateItems()
-                            end
-                        end,
-                    })
+                    local ok, reader = pcall(function()
+                        return ArticleReader:new{
+                            article       = article,
+                            articles      = articles,
+                            all_articles  = self.articles,
+                            article_index = i,
+                            on_close      = function()
+                                Cache.saveArticles(self.articles)
+                                if self.filter_unread or marked_read then
+                                    self:_applyFilter(true)
+                                else
+                                    self:_populateItems()
+                                end
+                            end,
+                        }
+                    end)
                     UIManager:close(msg)
+                    if ok and reader then
+                        UIManager:show(reader)
+                    else
+                        UIManager:show(InfoMessage:new{
+                            text = _("Could not open article."),
+                        })
+                    end
                 end)
             end,
             hold_callback = function(article)

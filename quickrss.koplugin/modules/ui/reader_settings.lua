@@ -94,6 +94,10 @@ function ReaderSettingsUI:init()
     }
     local title_bar_h = title_bar:getSize().h
 
+    local function alignText(justify)
+        return justify == false and _("Left") or _("Justified")
+    end
+
     -- ── Value TextWidgets ──────────────────────────────────────────────────────
     self.font_val    = TextWidget:new{
         text = fontDisplayName(self.s.font_file),
@@ -107,23 +111,28 @@ function ReaderSettingsUI:init()
         text = spacingText(self.s.line_spacing),
         face = VALUE_FACE,
     }
+    self.align_val   = TextWidget:new{
+        text = alignText(self.s.justify),
+        face = VALUE_FACE,
+    }
 
     -- ── Row builder (shared) ────────────────────────────────────────────────
     local function makeRow(label, val_widget, on_tap)
         return SR.makeRow(inner_w, label, val_widget, on_tap)
     end
 
-    -- ── Three rows ────────────────────────────────────────────────────────────
+    -- ── Rows ─────────────────────────────────────────────────────────────────
     local row_font = makeRow(_("Font"), self.font_val, function()
         local fonts = scanFonts()
         local buttons = {}
+        local font_dialog
         for _, font in ipairs(fonts) do
             local is_current = font.path == (self.s.font_file or "")
             local label = is_current and ("✓  " .. font.name) or font.name
             local path  = font.path   -- capture for closure
             local name  = font.name
             table.insert(buttons, {{ text = label, callback = function()
-                UIManager:close(font_dialog)  -- luacheck: ignore (forward ref)
+                UIManager:close(font_dialog)
                 self.s.font_file = path
                 Config.saveReaderSettings(self.s)
                 self.font_val:setText(name)
@@ -141,7 +150,7 @@ function ReaderSettingsUI:init()
             title_text      = _("Font size"),
             value           = self.s.font_size,
             value_min       = 12,
-            value_max       = 255,
+            value_max       = 64,
             value_step      = 0.5,
             value_hold_step = 4,
             default_value   = 21,
@@ -178,6 +187,15 @@ function ReaderSettingsUI:init()
         })
     end)
 
+    local row_align = makeRow(_("Text alignment"), self.align_val, function()
+        self.s.justify = (self.s.justify == false)
+        Config.saveReaderSettings(self.s)
+        self.align_val:setText(alignText(self.s.justify))
+        self.rows_group:resetLayout()
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+        if self.on_change then self.on_change(self.s) end
+    end)
+
     local function sep()
         return LineWidget:new{
             background = Blitbuffer.COLOR_LIGHT_GRAY,
@@ -193,10 +211,12 @@ function ReaderSettingsUI:init()
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_size },
         sep(),
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_spacing },
+        sep(),
+        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_align },
     }
 
     -- ── Popup frame (height computed from content) ─────────────────────────────
-    local rows_content_h = ROW_H * 3 + Size.line.thin * 2
+    local rows_content_h = ROW_H * 4 + Size.line.thin * 3
     local popup_h        = title_bar_h + rows_content_h + 2 * Size.border.window
 
     local popup = FrameContainer:new{

@@ -30,6 +30,8 @@ local DEFAULT_FEEDS = {
     { name = "Ars Technica", url = "feeds.arstechnica.com/arstechnica/index" },
 }
 
+local DEFAULT_FT_URL = "https://ftr.fivefilters.net/makefulltextfeed.php"
+
 local DEFAULT_ARTICLE_SETTINGS = {
     items_per_feed         = 20,    -- most-recent articles to keep per feed
     max_cache_age_days     = 10,    -- treat cache as empty after this many days (0 = never)
@@ -37,7 +39,7 @@ local DEFAULT_ARTICLE_SETTINGS = {
     article_images_enabled = true,  -- download and display images inside articles
     card_font_size         = 14,    -- base font size for article cards in feed list
     fulltext_enabled       = true,  -- fetch full article text for truncated feeds
-    fulltext_url           = "https://ftr.fivefilters.net/makefulltextfeed.php",
+    fulltext_url           = DEFAULT_FT_URL,
     custom_dns             = false, -- use custom DNS resolver to bypass system DNS bugs
 }
 
@@ -124,6 +126,7 @@ local DEFAULT_READER_SETTINGS = {
     font_file    = "",   -- "" = let MuPDF use its default serif
     font_size    = 21.0, -- pt (matches KOReader's default)
     line_spacing = 15,   -- x10 (15 → 1.5)
+    justify      = true, -- true = justified text, false = left-aligned
 }
 
 function Config.getReaderSettings()
@@ -136,11 +139,14 @@ function Config.getReaderSettings()
         font_file    = val("font_file"),
         font_size    = val("font_size"),
         line_spacing = val("line_spacing"),
+        justify      = val("justify"),
     }
 end
 
 function Config.saveReaderSettings(s)
     settings():saveSetting("reader_settings", s):flush()
 end
+
+Config.DEFAULT_FT_URL = DEFAULT_FT_URL
 
 return Config

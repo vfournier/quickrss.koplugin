@@ -217,7 +217,10 @@ local function wrapSocket(sock)
     -- falls through via its own __index metamethod to the real socket.
     local index_tbl = setmetatable({
         connect = function(_, address, port)
-            if not address:match("^%d+%.%d+%.%d+%.%d+$") then
+            if type(address) == "string"
+            and address ~= "*"
+            and not address:match("^%d+%.%d+%.%d+%.%d+$")
+            and not address:find(":", 1, true) then
                 local ip = DNS.resolve(address)
                 if ip then
                     address = ip
@@ -272,8 +275,5 @@ function DNS.uninstall()
     _installed = false
     logger.info("QuickRSS DNS: custom resolver uninstalled")
 end
-
--- Seed RNG once at module load
-math.randomseed(os.time() + (os.clock() * 1000))
 
 return DNS
