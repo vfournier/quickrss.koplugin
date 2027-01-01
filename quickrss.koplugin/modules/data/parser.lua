@@ -129,6 +129,27 @@ end
 
 Parser.isTruncated = _isTruncated
 
+-- Return true when a long RSS body contains no HTML paragraph/line-break tags
+-- (e.g. The Register's RSS feed flattens entire articles into one wall of text
+-- with zero <p>, <br>, or newline breaks).
+local function _hasBlockFormatting(html)
+    if not html or html == "" then return false end
+    local lower = html:lower()
+    return lower:find("<p[%s>]") ~= nil
+        or lower:find("<br[%s/>]") ~= nil
+        or lower:find("<div[%s>]") ~= nil
+        or lower:find("<li[%s>]") ~= nil
+        or lower:find("<h[1-6][%s>]") ~= nil
+end
+
+local function _isUnformattedWallOfText(html)
+    if not html or html == "" then return false end
+    if _plainLength(html) < 600 then return false end
+    return not _hasBlockFormatting(html)
+end
+
+Parser.isUnformattedWallOfText = _isUnformattedWallOfText
+
 -- Extract a tag's inner content from an XML block.
 -- Returns (value, was_cdata).
 local function _extractXmlTag(block, tag)
@@ -401,15 +422,25 @@ end
 -- page fetch + built-in Lua article extraction.
 -- Returns (html, og_image_url, source_tag, ff_gone) where source_tag is
 -- "fivefilters", "direct", or nil on failure.
-local function _fetchFullTextWithFallback(article_url, ft_base_url, current_plain_len, skip_ff)
+local function _fetchFullTextWithFallback(article_url, ft_base_url, current_plain_len, skip_ff, is_unformatted)
     if not article_url or article_url == "" or not article_url:match("^https?://") then
         return nil, nil, nil, false
+    end
+
+    local function isBetterHtml(candidate_html)
+        if not candidate_html then return false end
+        local ext_len = _plainLength(candidate_html)
+        if ext_len < 150 then return false end
+        if is_unformatted and _hasBlockFormatting(candidate_html) then
+            return ext_len >= math.floor(current_plain_len * 0.7)
+        end
+        return ext_len > (current_plain_len + 80)
     end
 
     local ff_gone = false
     if not skip_ff and not _isDefunctFiveFilters(ft_base_url) then
         local ff_html, ff_err = _fetchViaFiveFilters(article_url, ft_base_url)
-        if ff_html and _plainLength(ff_html) > current_plain_len then
+        if isBetterHtml(ff_html) then
             return ff_html, nil, "fivefilters", false
         end
         if ff_err == "ff_gone" then
@@ -426,11 +457,8 @@ local function _fetchFullTextWithFallback(article_url, ft_base_url, current_plai
     end
 
     local extracted, og_img = Parser.extractArticleHtml(page_html, final_url or article_url)
-    if extracted then
-        local ext_len = _plainLength(extracted)
-        if ext_len >= 150 and ext_len > (current_plain_len + 80) then
-            return extracted, og_img, "direct", ff_gone
-        end
+    if isBetterHtml(extracted) then
+        return extracted, og_img, "direct", ff_gone
     end
     return nil, og_img, nil, ff_gone
 end
@@ -579,7 +607,8 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                     elseif recently_tried then
                         stats.ft_skipped = stats.ft_skipped + 1
                     elseif _plainLength(art.content) < FULLTEXT_MIN_LENGTH
-                        or _isTruncated(art.content) then
+                        or _isTruncated(art.content)
+                        or _isUnformattedWallOfText(art.content) then
                         table.insert(needs_ft, art)
                     end
                 end
@@ -597,7 +626,9 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                 end
                 logger.info("QuickRSS full-text fetch:", art.link)
                 local cur_len = _plainLength(art.content)
-                local full_html, og_img, src, ff_gone = _fetchFullTextWithFallback(art.link, ft_url, cur_len, skip_ff)
+                local is_unformatted = _isUnformattedWallOfText(art.content)
+                local full_html, og_img, src, ff_gone = _fetchFullTextWithFallback(
+                    art.link, ft_url, cur_len, skip_ff, is_unformatted)
                 if ff_gone then skip_ff = true end
                 art.fulltext_attempted_at = now
                 if full_html then

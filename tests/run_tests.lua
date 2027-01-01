@@ -500,6 +500,42 @@ test("fetchAll handles 304 reuse, direct fallback on FiveFilters failure, and sk
     assertEq(direct_calls, prev_direct, "304 + cached FT flags must not re-call direct fetch")
 end)
 
+test("isUnformattedWallOfText triggers full-text fetch to restore paragraphs", function()
+    local flat = string.rep("Unformatted wall of text from RSS without paragraphs. ", 50)
+    assertTrue(Parser.isUnformattedWallOfText(flat), "flat long text should be detected")
+    assertTrue(not Parser.isUnformattedWallOfText("<p>" .. flat .. "</p>"), "HTML with <p> should not trigger")
+    assertTrue(not Parser.isUnformattedWallOfText("short plain text"), "short text handled by length check")
+
+    local fetched_page = false
+    _mock_http_handler = function(_, req)
+        if req.url == "https://reg.test/rss.xml" then
+            local rss = '<?xml version="1.0"?><rss version="2.0"><channel><title>Reg</title>'
+                .. '<item><title>Wall</title><link>https://reg.test/a1</link>'
+                .. '<content:encoded>' .. flat .. '</content:encoded></item></channel></rss>'
+            return writeSink(req, rss), 200, {}
+        elseif req.url == "https://reg.test/a1" then
+            fetched_page = true
+            local p1 = string.rep("Paragraph one with proper breaks. ", 35)
+            local p2 = string.rep("Paragraph two with proper breaks. ", 35)
+            local page = "<html><body><article><p>" .. p1 .. "</p><p>" .. p2 .. "</p></article></body></html>"
+            return writeSink(req, page), 200, {}
+        end
+        return nil, "unexpected " .. req.url
+    end
+
+    local got_arts, got_stats
+    Parser.fetchAll(
+        { { name = "Reg", url = "https://reg.test/rss.xml" } },
+        function(arts, _, stats) got_arts = arts; got_stats = stats end,
+        function(err) error("unexpected error: " .. tostring(err)) end,
+        nil, nil, {},
+        { feed_meta = {}, cached_articles = {} }
+    )
+    assertTrue(fetched_page, "expected direct fetch for unformatted wall-of-text RSS")
+    assertEq(got_stats.ft_direct, 1)
+    assertTrue(got_arts[1].content:find("<p>", 1, true) ~= nil, "expected formatted <p> HTML")
+end)
+
 -- Cleanup temp directory
 os.execute("rm -rf " .. TMP_DIR)
 
