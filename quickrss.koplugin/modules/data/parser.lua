@@ -332,15 +332,19 @@ function Parser.extractArticleHtml(raw_html, base_url)
     return candidate, og_img
 end
 
+local function _isDefunctFiveFilters(url)
+    return not url or url == ""
+        or url:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) ~= nil
+end
+
 -- Build a FiveFilters endpoint URL safely even if base_url already has query params.
 local function _buildFiveFiltersUrl(base_url, encoded_article_url)
-    local base = (base_url and base_url ~= "") and base_url or Config.DEFAULT_FT_URL
-    local sep = base:find("?", 1, true) and "&" or "?"
-    return base .. sep .. "step=3&fulltext=1&url=" .. encoded_article_url
+    local sep = base_url:find("?", 1, true) and "&" or "?"
+    return base_url .. sep .. "step=3&fulltext=1&url=" .. encoded_article_url
         .. "&max=3&links=preserve&exc=1&submit=Create+Feed"
 end
 
--- Fetch full-text HTML for a single article via FiveFilters.
+-- Fetch full-text HTML for a single article via a custom/self-hosted FiveFilters instance.
 -- Returns (sanitized_html, nil) on success, or (nil, reason) on failure.
 local function _fetchViaFiveFilters(article_url, base_url)
     local encoded = util.urlEncode(article_url)
@@ -350,6 +354,9 @@ local function _fetchViaFiveFilters(article_url, base_url)
     local body, err = _fetchRaw(ff_url, "application/rss+xml,application/xml,text/xml,*/*")
     if not body then
         logger.warn("QuickRSS FiveFilters fetch failed:", err)
+        if err == "HTTP 410" then
+            return nil, "ff_gone"
+        end
         return nil, "ff_net:" .. tostring(err)
     end
     if body:find("URL blocked", 1, true) then
@@ -390,37 +397,42 @@ local function _fetchViaFiveFilters(article_url, base_url)
     return desc, nil
 end
 
--- Try FiveFilters first, then fall back to direct page fetch + Lua extraction.
--- Returns (html, og_image_url, source_tag) where source_tag is
+-- Try a configured self-hosted extraction URL first, then fall back to direct
+-- page fetch + built-in Lua article extraction.
+-- Returns (html, og_image_url, source_tag, ff_gone) where source_tag is
 -- "fivefilters", "direct", or nil on failure.
-local function _fetchFullTextWithFallback(article_url, ft_base_url, current_plain_len)
+local function _fetchFullTextWithFallback(article_url, ft_base_url, current_plain_len, skip_ff)
     if not article_url or article_url == "" or not article_url:match("^https?://") then
-        return nil, nil, nil
+        return nil, nil, nil, false
     end
 
-    -- Strategy 1: FiveFilters (or user's custom extraction URL)
-    local ff_html, ff_err = _fetchViaFiveFilters(article_url, ft_base_url)
-    if ff_html and _plainLength(ff_html) > current_plain_len then
-        return ff_html, nil, "fivefilters"
+    local ff_gone = false
+    if not skip_ff and not _isDefunctFiveFilters(ft_base_url) then
+        local ff_html, ff_err = _fetchViaFiveFilters(article_url, ft_base_url)
+        if ff_html and _plainLength(ff_html) > current_plain_len then
+            return ff_html, nil, "fivefilters", false
+        end
+        if ff_err == "ff_gone" then
+            ff_gone = true
+        end
+        logger.dbg("QuickRSS: FiveFilters skipped/failed (", ff_err, "), trying direct fetch:", article_url)
     end
-    logger.dbg("QuickRSS: FiveFilters skipped/failed (", ff_err, "), trying direct fetch:", article_url)
 
-    -- Strategy 2: Direct page fetch + lightweight Lua article extractor
+    -- Direct page fetch + lightweight Lua article extractor
     local page_html, page_err, final_url = _fetchRaw(article_url)
     if not page_html then
         logger.warn("QuickRSS direct full-text fetch failed:", article_url, page_err)
-        return nil, nil, nil
+        return nil, nil, nil, ff_gone
     end
 
     local extracted, og_img = Parser.extractArticleHtml(page_html, final_url or article_url)
     if extracted then
         local ext_len = _plainLength(extracted)
-        -- Accept only if meaningfully richer than the existing RSS content.
         if ext_len >= 150 and ext_len > (current_plain_len + 80) then
-            return extracted, og_img, "direct"
+            return extracted, og_img, "direct", ff_gone
         end
     end
-    return nil, og_img, nil
+    return nil, og_img, nil, ff_gone
 end
 
 -- ── fetchAll ──────────────────────────────────────────────────────────────────
@@ -576,6 +588,7 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
 
         if #needs_ft > 0 then
             local ft_url = art_settings.fulltext_url
+            local skip_ff = false
             for j, art in ipairs(needs_ft) do
                 if on_status then
                     on_status("Fetching full text " .. j .. "/" .. #needs_ft
@@ -584,7 +597,8 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                 end
                 logger.info("QuickRSS full-text fetch:", art.link)
                 local cur_len = _plainLength(art.content)
-                local full_html, og_img, src = _fetchFullTextWithFallback(art.link, ft_url, cur_len)
+                local full_html, og_img, src, ff_gone = _fetchFullTextWithFallback(art.link, ft_url, cur_len, skip_ff)
+                if ff_gone then skip_ff = true end
                 art.fulltext_attempted_at = now
                 if full_html then
                     art.content         = full_html

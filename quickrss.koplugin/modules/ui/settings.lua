@@ -118,9 +118,15 @@ function SettingsUI:init()
     local row6 = makeRow(_("Full-text extraction"), self.ft_val,
                          function() self:_toggleFulltext() end)
 
+    local function ftUrlLabel(u)
+        if not u or u == "" or u == DEFAULT_FT_URL
+        or u:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) then
+            return _("Built-in")
+        end
+        return _("Custom")
+    end
     self.ft_url_val = TextWidget:new{
-        text = self.s.fulltext_url == DEFAULT_FT_URL
-            and _("Default") or _("Custom"),
+        text = ftUrlLabel(self.s.fulltext_url),
         face = VALUE_FACE,
     }
     local row7 = makeRow(_("Extraction URL"), self.ft_url_val,
@@ -277,7 +283,7 @@ function SettingsUI:_editFulltextUrl()
     dialog = InputDialog:new{
         title      = _("Extraction service URL"),
         input      = self.s.fulltext_url,
-        input_hint = DEFAULT_FT_URL,
+        input_hint = _("Leave empty for built-in extractor"),
         buttons    = {
             {
                 {
@@ -288,11 +294,11 @@ function SettingsUI:_editFulltextUrl()
                     end,
                 },
                 {
-                    text     = _("Restore default"),
+                    text     = _("Use built-in"),
                     callback = function()
                         self.s.fulltext_url = DEFAULT_FT_URL
                         Config.saveArticleSettings(self.s)
-                        self.ft_url_val:setText(_("Default"))
+                        self.ft_url_val:setText(_("Built-in"))
                         self.rows_group:resetLayout()
                         UIManager:setDirty(self, function() return "ui", self.dimen end)
                         UIManager:close(dialog)
@@ -302,15 +308,14 @@ function SettingsUI:_editFulltextUrl()
                     text      = _("Save"),
                     is_enter_default = true,
                     callback  = function()
-                        local val = dialog:getInputText()
-                        if val and val ~= "" then
-                            self.s.fulltext_url = val
-                            Config.saveArticleSettings(self.s)
-                            self.ft_url_val:setText(
-                                val == DEFAULT_FT_URL and _("Default") or _("Custom"))
-                            self.rows_group:resetLayout()
-                            UIManager:setDirty(self, function() return "ui", self.dimen end)
-                        end
+                        local val = (dialog:getInputText() or ""):match("^%s*(.-)%s*$")
+                        self.s.fulltext_url = val
+                        Config.saveArticleSettings(self.s)
+                        local is_builtin = (val == "" or val == DEFAULT_FT_URL
+                            or val:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) ~= nil)
+                        self.ft_url_val:setText(is_builtin and _("Built-in") or _("Custom"))
+                        self.rows_group:resetLayout()
+                        UIManager:setDirty(self, function() return "ui", self.dimen end)
                         UIManager:close(dialog)
                     end,
                 },

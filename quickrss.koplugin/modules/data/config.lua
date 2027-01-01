@@ -30,7 +30,10 @@ local DEFAULT_FEEDS = {
     { name = "Ars Technica", url = "feeds.arstechnica.com/arstechnica/index" },
 }
 
-local DEFAULT_FT_URL = "https://ftr.fivefilters.net/makefulltextfeed.php"
+-- Public ftr.fivefilters.net was discontinued (HTTP 410 Gone).
+-- Leave empty by default to use the built-in direct Lua extractor immediately;
+-- users with a self-hosted FiveFilters instance can enter its URL in Settings.
+local DEFAULT_FT_URL = ""
 
 local DEFAULT_ARTICLE_SETTINGS = {
     items_per_feed         = 20,    -- most-recent articles to keep per feed

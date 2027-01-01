@@ -478,6 +478,7 @@ test("fetchAll handles 304 reuse, direct fallback on FiveFilters failure, and sk
         { feed_meta = feed_meta, cached_articles = {} }
     )
     assertEq(#first_articles, 2)
+    assertEq(ff_calls, 0, "defunct ftr.fivefilters.net must not be called")
     assertEq(first_stats.ft_direct, 1)
     assertEq(first_stats.ft_failed, 1)
     assertEq(first_articles[1].fulltext_source, "direct")
