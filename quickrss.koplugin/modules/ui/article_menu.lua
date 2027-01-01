@@ -10,11 +10,14 @@
 
 local ButtonDialog   = require("ui/widget/buttondialog")
 local Cache          = require("modules/data/cache")
+local Config         = require("modules/data/config")
 local ConfirmBox     = require("ui/widget/confirmbox")
 local Device         = require("device")
 local Font           = require("ui/font")
 local Icons          = require("modules/ui/icons")
+local InfoMessage    = require("ui/widget/infomessage")
 local Notification   = require("ui/widget/notification")
+local Parser         = require("modules/data/parser")
 local QRMessage      = require("ui/widget/qrmessage")
 local TextBoxWidget  = require("ui/widget/textboxwidget")
 local TextUtil       = require("modules/data/text_util")
@@ -27,7 +30,8 @@ local Screen = Device.screen
 
 local ArticleMenu = {}
 
-function ArticleMenu.show(article, articles, on_change)
+function ArticleMenu.show(article, articles, on_change, opts)
+    opts = opts or {}
     local meta_parts = {}
     if article.source and article.source ~= "" then
         table.insert(meta_parts, article.source)
@@ -56,6 +60,7 @@ function ArticleMenu.show(article, articles, on_change)
         if on_change then on_change() end
     end
 
+    local art_settings = Config.getArticleSettings()
     local buttons = {
         {{ text = Icons.SAVE .. "  " .. (article.saved and _("Unsave Article") or _("Save Article")), callback = function()
             UIManager:close(dialog)
@@ -63,38 +68,74 @@ function ArticleMenu.show(article, articles, on_change)
             if articles then Cache.saveArticles(articles) end
             if on_change then on_change() end
         end }},
-        {{ text = Icons.COPY .. "  " .. _("Copy Link"), callback = function()
+    }
+
+    if art_settings.fulltext_mode ~= "off"
+    and article.link and article.link:match("^https?://") then
+        local already_ft = (article.fulltext_source == "direct" or article.fulltext_source == "fivefilters")
+        table.insert(buttons, {{ text = Icons.FETCH .. "  " .. (already_ft and _("Re-fetch Full Text") or _("Fetch Full Text")), callback = function()
             UIManager:close(dialog)
-            if article.link and article.link ~= "" then
-                if Device:hasClipboard() then
-                    Device.input.setClipboardText(article.link)
-                    UIManager:show(Notification:new{
-                        text = _("Link copied to clipboard"),
-                    })
-                else
-                    UIManager:show(Notification:new{
-                        text = _("Clipboard not available on this device"),
-                    })
-                end
+            if opts.on_fetch_fulltext then
+                opts.on_fetch_fulltext()
+                return
             end
-        end }},
-        {{ text = Icons.QRCODE .. "  " .. _("Show QR Code"), callback = function()
-            UIManager:close(dialog)
-            if article.link and article.link ~= "" then
-                UIManager:show(QRMessage:new{
-                    text   = article.link,
-                    width  = Screen:getWidth(),
-                    height = Screen:getHeight(),
+            local msg = InfoMessage:new{
+                text = _("Fetching full article…"),
+                timeout = 30,
+            }
+            UIManager:show(msg)
+            UIManager:nextTick(function()
+                Parser.fetchArticleFullText(article,
+                    function()
+                        if articles then Cache.saveArticles(articles) end
+                        UIManager:close(msg)
+                        UIManager:show(Notification:new{
+                            text = _("Full article fetched"),
+                        })
+                        if on_change then on_change() end
+                    end,
+                    function()
+                        UIManager:close(msg)
+                        UIManager:show(Notification:new{
+                            text = _("Could not fetch full article"),
+                        })
+                    end
+                )
+            end)
+        end }})
+    end
+
+    table.insert(buttons, {{ text = Icons.COPY .. "  " .. _("Copy Link"), callback = function()
+        UIManager:close(dialog)
+        if article.link and article.link ~= "" then
+            if Device:hasClipboard() then
+                Device.input.setClipboardText(article.link)
+                UIManager:show(Notification:new{
+                    text = _("Link copied to clipboard"),
+                })
+            else
+                UIManager:show(Notification:new{
+                    text = _("Clipboard not available on this device"),
                 })
             end
-        end }},
-        {{ text = Icons.BOOK .. "  " .. (article.read and _("Mark as Unread") or _("Mark as Read")), callback = function()
-            UIManager:close(dialog)
-            article.read = not article.read
-            if articles then Cache.saveArticles(articles) end
-            if on_change then on_change() end
-        end }},
-    }
+        end
+    end }})
+    table.insert(buttons, {{ text = Icons.QRCODE .. "  " .. _("Show QR Code"), callback = function()
+        UIManager:close(dialog)
+        if article.link and article.link ~= "" then
+            UIManager:show(QRMessage:new{
+                text   = article.link,
+                width  = Screen:getWidth(),
+                height = Screen:getHeight(),
+            })
+        end
+    end }})
+    table.insert(buttons, {{ text = Icons.BOOK .. "  " .. (article.read and _("Mark as Unread") or _("Mark as Read")), callback = function()
+        UIManager:close(dialog)
+        article.read = not article.read
+        if articles then Cache.saveArticles(articles) end
+        if on_change then on_change() end
+    end }})
 
     if articles then
         table.insert(buttons, {{ text = Icons.CLEAR .. "  " .. _("Delete From Cache"), callback = function()

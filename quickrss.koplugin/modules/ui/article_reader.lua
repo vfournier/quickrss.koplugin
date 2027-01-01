@@ -29,8 +29,10 @@ local LineWidget       = require("ui/widget/linewidget")
 local ButtonDialog     = require("ui/widget/buttondialog")
 local Font             = require("ui/font")
 local Icons            = require("modules/ui/icons")
+local InfoMessage      = require("ui/widget/infomessage")
 local NetworkMgr       = require("ui/network/manager")
 local Notification     = require("ui/widget/notification")
+local Parser           = require("modules/data/parser")
 local QRMessage        = require("ui/widget/qrmessage")
 local ScrollHtmlWidget = require("ui/widget/scrollhtmlwidget")
 local Size             = require("ui/size")
@@ -111,6 +113,8 @@ blockquote           { margin: 0.5em 1em; }
 a                    { text-decoration: underline; }
 .img-link             { display: block !important; text-align: center !important; text-decoration: none !important; }
 .meta                { font-size: 0.85em; margin: 0 0 0.8em; }
+.ft-prompt           { text-align: center; margin: 1.4em 0 1em; padding: 0.6em 1em; border: 1px solid #333333; }
+.ft-prompt a         { text-decoration: none; font-weight: bold; }
 hr                   { border: none; border-top: 1px solid #999999; margin: 0.8em 0 1em; }
 figure               { text-align: center; margin: 0.5em 0; }
 ]], font_family, scaled_size, prefs.line_spacing / 10,
@@ -237,7 +241,45 @@ function ArticleReader:init()
         footer_h = nav_footer_widget:getSize().h
     end
 
-    local article_images_enabled = Config.getArticleSettings().article_images_enabled
+    self.html = self:_buildHtml()
+    self.scroll_w = screen_w
+    self.scroll_h = screen_h - title_h - footer_h
+
+    -- Build layout: title_bar → scroll → (optional footer).
+    -- nav_footer_widget is optional; track scroll_idx so that _applyPrefs can
+    -- replace the scroll widget regardless of what precedes it.
+    self.layout_group = VerticalGroup:new{ align = "left", title_bar }
+    self.scroll_idx = #self.layout_group + 1
+    table.insert(self.layout_group, ScrollHtmlWidget:new{
+        html_body               = self.html,
+        css                     = makeCSS(self.prefs),
+        width                   = self.scroll_w,
+        height                  = self.scroll_h,
+        dialog                  = self,
+        html_resource_directory = IMAGE_DIR,
+        highlight_text_selection = true,
+        html_link_tapped_callback = function(link)
+            self:_onLinkTapped(link)
+        end,
+    })
+    if nav_footer_widget then
+        table.insert(self.layout_group, nav_footer_widget)
+    end
+
+    self[1] = FrameContainer:new{
+        width      = screen_w,
+        height     = screen_h,
+        padding    = 0,
+        margin     = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        self.layout_group,
+    }
+end
+
+function ArticleReader:_buildHtml()
+    local art_settings = Config.getArticleSettings()
+    local article_images_enabled = art_settings.article_images_enabled
     local content_parts = {}
 
     -- Banner image rendered inside the HTML content (only when supported & present)
@@ -278,7 +320,6 @@ function ArticleReader:init()
     table.insert(content_parts, '<hr>')
 
     -- ── Body content ──────────────────────────────────────────────────────────
-    -- Use raw HTML content; fall back to escaped paragraph-wrapped full_text.
     local body = self.article.content or ""
     if body == "" then
         local fallback = escapeHtml(self.article.full_text or _("No content available."))
@@ -300,7 +341,6 @@ function ArticleReader:init()
     end
 
     if article_images_enabled then
-        -- Pass 1 (pre-localization): remove size variants of the banner image.
         if self.article.image_url then
             local base = self.article.image_url:match("^([^?#]+)") or self.article.image_url
             local stem = base:match("^(.-)%-%d+x%d+%.[^./]+$")
@@ -310,7 +350,6 @@ function ArticleReader:init()
         end
 
         body = Images.constrainImages(body)
-        -- Only attempt remote image downloads when already online (avoids stalling offline on Kobo).
         if body:find('src%s*=%s*["\']https?://') or body:find('src%s*=%s*["\']//') then
             if NetworkMgr:isConnected() then
                 local failed_urls = Cache.loadFailedImages()
@@ -325,13 +364,13 @@ function ArticleReader:init()
                     )
                 end
                 Cache.saveFailedImages(failed_urls)
-                if self.articles then
-                    Cache.saveArticles(self.articles)
+                local persist_list = self.all_articles or self.articles
+                if persist_list then
+                    Cache.saveArticles(persist_list)
                 end
             end
         end
 
-        -- Pass 2 (post-localization): strip duplicate banner by local filename.
         if self.article.image_path then
             local fname = self.article.image_path:match("([^/]+)$")
             if fname then
@@ -339,7 +378,6 @@ function ArticleReader:init()
             end
         end
 
-        -- Wrap local supported <img> tags in tappable links for full-screen preview.
         body = body:gsub('(<[Ii][Mm][Gg][^>]*[Ss][Rr][Cc]%s*=%s*"([^"/]+)"[^>]*/?>)',
             function(tag, src)
                 if Images.isSupportedImagePath(src) then
@@ -359,43 +397,64 @@ function ArticleReader:init()
         body = body:gsub("</[Ii][Mm][Gg]%s*>", "")
     end
 
-    self.html = '<div class="content">\n'
-        .. table.concat(content_parts, "\n") .. "\n"
-        .. body
-        .. "\n</div>"
-    self.scroll_w = screen_w
-    self.scroll_h = screen_h - title_h - footer_h
-
-    -- Build layout: title_bar → scroll → (optional footer).
-    -- nav_footer_widget is optional; track scroll_idx so that _applyPrefs can
-    -- replace the scroll widget regardless of what precedes it.
-    self.layout_group = VerticalGroup:new{ align = "left", title_bar }
-    self.scroll_idx = #self.layout_group + 1
-    table.insert(self.layout_group, ScrollHtmlWidget:new{
-        html_body               = self.html,
-        css                     = makeCSS(self.prefs),
-        width                   = self.scroll_w,
-        height                  = self.scroll_h,
-        dialog                  = self,
-        html_resource_directory = IMAGE_DIR,
-        highlight_text_selection = true,
-        html_link_tapped_callback = function(link)
-            self:_onLinkTapped(link)
-        end,
-    })
-    if nav_footer_widget then
-        table.insert(self.layout_group, nav_footer_widget)
+    local ft_prompt = ""
+    if art_settings.fulltext_mode ~= "off" and Parser.needsFullText(self.article) then
+        local label = (self.article.fulltext_source == "failed")
+            and _("Retry full article")
+            or  _("Fetch full article")
+        ft_prompt = '\n<div class="ft-prompt"><a href="quickrss-fulltext:fetch">'
+            .. escapeHtml(label) .. '</a></div>'
     end
 
-    self[1] = FrameContainer:new{
-        width      = screen_w,
-        height     = screen_h,
-        padding    = 0,
-        margin     = 0,
-        bordersize = 0,
-        background = Blitbuffer.COLOR_WHITE,
-        self.layout_group,
+    return '<div class="content">\n'
+        .. table.concat(content_parts, "\n") .. "\n"
+        .. body
+        .. ft_prompt
+        .. "\n</div>"
+end
+
+function ArticleReader:_fetchFullText()
+    if self._fetching_ft then return end
+    self._fetching_ft = true
+    local msg = InfoMessage:new{
+        text = _("Fetching full article…"),
+        timeout = 30,
     }
+    UIManager:show(msg)
+    UIManager:nextTick(function()
+        Parser.fetchArticleFullText(self.article,
+            function()
+                local art_settings = Config.getArticleSettings()
+                if art_settings.thumbnails_enabled and self.article.image_url
+                and not self.article.image_path and NetworkMgr:isConnected() then
+                    local failed_urls = Cache.loadFailedImages()
+                    local fname = Images.downloadImage(self.article.image_url, {
+                        failed_urls = failed_urls,
+                        base_url    = self.article.link,
+                    })
+                    if fname then
+                        self.article.image_path = IMAGE_DIR .. "/" .. fname
+                    end
+                    Cache.saveFailedImages(failed_urls)
+                end
+                self.html = self:_buildHtml()
+                local persist_list = self.all_articles or self.articles
+                if persist_list then
+                    Cache.saveArticles(persist_list)
+                end
+                self._fetching_ft = false
+                UIManager:close(msg)
+                self:_applyPrefs(self.prefs)
+            end,
+            function()
+                self._fetching_ft = false
+                UIManager:close(msg)
+                UIManager:show(Notification:new{
+                    text = _("Could not fetch full article"),
+                })
+            end
+        )
+    end)
 end
 
 function ArticleReader:_openReaderSettings()
@@ -421,7 +480,11 @@ function ArticleReader:onTapTitle()
         if not found then
             self:onClose()
         end
-    end)
+    end, {
+        on_fetch_fulltext = function()
+            self:_fetchFullText()
+        end,
+    })
     return true
 end
 
@@ -445,6 +508,11 @@ end
 
 function ArticleReader:_onLinkTapped(link)
     if not link or not link.uri then return end
+
+    if link.uri == "quickrss-fulltext:fetch" then
+        self:_fetchFullText()
+        return
+    end
 
     local img_file = link.uri:match("^quickrss%-img:(.+)$")
     if img_file then

@@ -36,14 +36,15 @@ local DEFAULT_FEEDS = {
 local DEFAULT_FT_URL = ""
 
 local DEFAULT_ARTICLE_SETTINGS = {
-    items_per_feed         = 20,    -- most-recent articles to keep per feed
-    max_cache_age_days     = 10,    -- treat cache as empty after this many days (0 = never)
-    thumbnails_enabled     = true,  -- download and display feed-list thumbnails
-    article_images_enabled = true,  -- download and display images inside articles
-    card_font_size         = 14,    -- base font size for article cards in feed list
-    fulltext_enabled       = true,  -- fetch full article text for truncated feeds
+    items_per_feed         = 20,       -- most-recent articles to keep per feed
+    max_cache_age_days     = 10,       -- treat cache as empty after this many days (0 = never)
+    thumbnails_enabled     = true,     -- download and display feed-list thumbnails
+    article_images_enabled = true,     -- download and display images inside articles
+    card_font_size         = 14,       -- base font size for article cards in feed list
+    fulltext_mode          = "manual", -- "manual" (on demand), "auto", or "off"
+    fulltext_enabled       = true,     -- kept in sync for backwards compatibility
     fulltext_url           = DEFAULT_FT_URL,
-    custom_dns             = false, -- use custom DNS resolver to bypass system DNS bugs
+    custom_dns             = false,    -- use custom DNS resolver to bypass system DNS bugs
 }
 
 -- Lazily opened so require("modules/config") doesn't touch the filesystem
@@ -95,9 +96,11 @@ function Config.getArticleSettings()
     if saved and saved.article_images_enabled ~= nil then
         art_img = saved.article_images_enabled
     end
-    local ft = DEFAULT_ARTICLE_SETTINGS.fulltext_enabled
-    if saved and saved.fulltext_enabled ~= nil then
-        ft = saved.fulltext_enabled
+    local ft_mode = DEFAULT_ARTICLE_SETTINGS.fulltext_mode
+    if saved and (saved.fulltext_mode == "manual" or saved.fulltext_mode == "auto" or saved.fulltext_mode == "off") then
+        ft_mode = saved.fulltext_mode
+    elseif saved and saved.fulltext_enabled == false then
+        ft_mode = "off"
     end
     local cdns = DEFAULT_ARTICLE_SETTINGS.custom_dns
     if saved and saved.custom_dns ~= nil then
@@ -115,7 +118,8 @@ function Config.getArticleSettings()
         thumbnails_enabled     = thumb,
         article_images_enabled = art_img,
         card_font_size         = num("card_font_size"),
-        fulltext_enabled       = ft,
+        fulltext_mode          = ft_mode,
+        fulltext_enabled       = (ft_mode ~= "off"),
         fulltext_url           = (saved and saved.fulltext_url)       or DEFAULT_ARTICLE_SETTINGS.fulltext_url,
         custom_dns             = cdns,
     }

@@ -111,8 +111,14 @@ function SettingsUI:init()
                          function() self:_openCardFontSpin() end)
 
     -- ── Full-text extraction ────────────────────────────────────────────────
+    local function ftModeLabel(mode)
+        if mode == "auto" then return _("Auto") end
+        if mode == "off"  then return _("Off")  end
+        return _("On demand")
+    end
+    self._ftModeLabel = ftModeLabel
     self.ft_val = TextWidget:new{
-        text = self.s.fulltext_enabled and _("On") or _("Off"),
+        text = ftModeLabel(self.s.fulltext_mode),
         face = VALUE_FACE,
     }
     local row6 = makeRow(_("Full-text extraction"), self.ft_val,
@@ -263,9 +269,14 @@ function SettingsUI:_toggleArticleImages()
 end
 
 function SettingsUI:_toggleFulltext()
-    self.s.fulltext_enabled = not self.s.fulltext_enabled
+    local cur = self.s.fulltext_mode or "manual"
+    local next_mode = (cur == "manual") and "auto"
+        or (cur == "auto") and "off"
+        or "manual"
+    self.s.fulltext_mode = next_mode
+    self.s.fulltext_enabled = (next_mode ~= "off")
     Config.saveArticleSettings(self.s)
-    self.ft_val:setText(self.s.fulltext_enabled and _("On") or _("Off"))
+    self.ft_val:setText(self._ftModeLabel(next_mode))
     self.rows_group:resetLayout()
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end

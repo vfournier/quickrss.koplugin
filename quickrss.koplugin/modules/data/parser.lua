@@ -593,9 +593,9 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
             end
         end
 
-        -- ── Phase 2: enrich thin/truncated articles (FiveFilters + direct fallback) ──
+        -- ── Phase 2: enrich thin/truncated articles automatically only in "auto" mode ──
         local needs_ft = {}
-        if art_settings.fulltext_enabled then
+        if art_settings.fulltext_mode == "auto" then
             for _, art in ipairs(all_articles) do
                 if art.link and art.link ~= "" and art.link:match("^https?://") then
                     local already_enriched = (art.fulltext_source == "fivefilters"
@@ -677,6 +677,76 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                     end
                 end
                 _doFetch()
+            end)
+        end)
+    end
+end
+
+-- Return true when an article appears to benefit from on-demand full-text fetch.
+function Parser.needsFullText(art)
+    if not art or not art.link or not art.link:match("^https?://") then
+        return false
+    end
+    if art.fulltext_source == "fivefilters" or art.fulltext_source == "direct" then
+        return false
+    end
+    return _plainLength(art.content) < FULLTEXT_MIN_LENGTH
+        or _isTruncated(art.content)
+        or _isUnformattedWallOfText(art.content)
+end
+
+-- Fetch full-text HTML for a single article on demand (used by the reader button
+-- and article context menu). Prompts for WiFi via NetworkMgr if offline.
+-- Calls on_success(article, source_tag) or on_error(reason).
+function Parser.fetchArticleFullText(art, on_success, on_error)
+    local UIManager = require("ui/uimanager")
+    if not art or not art.link or not art.link:match("^https?://") then
+        if on_error then on_error("no_valid_url") end
+        return
+    end
+
+    local function _run()
+        local art_settings = Config.getArticleSettings()
+        local cur_len = _plainLength(art.content)
+        local is_unformatted = _isUnformattedWallOfText(art.content)
+        -- For an explicit user tap, ignore the previous-attempt TTL and retry.
+        local full_html, og_img, src = _fetchFullTextWithFallback(
+            art.link, art_settings.fulltext_url, cur_len, false, is_unformatted)
+        art.fulltext_attempted_at = os.time()
+        if full_html then
+            art.content         = full_html
+            art.fulltext_source = src
+            local plain = TextUtil.htmlToText(full_html)
+            art.full_text = plain
+            art.snippet   = TextUtil.truncUtf8(plain:gsub("\n+", " "), 300)
+            if not art.image_url then
+                art.image_url = og_img
+                    or full_html:match('<img[^>]+src%s*=%s*"(https?://[^"]+)"')
+                    or full_html:match("<img[^>]+src%s*=%s*'(https?://[^']+)'")
+            end
+            if on_success then on_success(art, src) end
+        else
+            art.fulltext_source = "failed"
+            if not art.image_url and og_img then
+                art.image_url = og_img
+            end
+            if on_error then on_error("extraction_failed") end
+        end
+    end
+
+    if NetworkMgr:isConnected() then
+        _run()
+    else
+        NetworkMgr:runWhenOnline(function()
+            UIManager:nextTick(function()
+                for i = #UIManager._window_stack, 1, -1 do
+                    local w = UIManager._window_stack[i]
+                    if w and w.widget and w.widget.tag == "NetworkMgr" then
+                        UIManager:close(w.widget)
+                        break
+                    end
+                end
+                _run()
             end)
         end)
     end

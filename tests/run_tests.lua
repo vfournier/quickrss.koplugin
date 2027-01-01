@@ -441,7 +441,58 @@ test("extractArticleHtml pulls <article>, promotes data-src, resolves URLs, gets
     assertTrue(out:find('src="https://news.example.com/images/photo.jpg"', 1, true), "data-src must be promoted and resolved")
 end)
 
+test("fetchAll respects manual default mode and fetchArticleFullText enriches on demand", function()
+    local Config = require("modules/data/config")
+    local s = Config.getArticleSettings()
+    assertEq(s.fulltext_mode, "manual", "default fulltext_mode must be manual (On demand)")
+
+    local direct_calls = 0
+    _mock_http_handler = function(_, req)
+        if req.url == "https://manual.test/rss.xml" then
+            local rss = '<?xml version="1.0"?><rss version="2.0"><channel><title>Manual</title>'
+                .. '<item><title>Teaser</title><link>https://manual.test/a1</link>'
+                .. '<description>Court résumé. Lire la suite</description></item></channel></rss>'
+            return writeSink(req, rss), 200, {}
+        elseif req.url == "https://manual.test/a1" then
+            direct_calls = direct_calls + 1
+            local page = "<html><body><article><p>"
+                .. string.rep("Contenu complet chargé à la demande sur Kobo. ", 12)
+                .. "</p></article></body></html>"
+            return writeSink(req, page), 200, {}
+        end
+        return nil, "unexpected " .. req.url
+    end
+
+    local arts
+    Parser.fetchAll(
+        { { name = "Manual", url = "https://manual.test/rss.xml" } },
+        function(a) arts = a end,
+        function(err) error("unexpected error: " .. tostring(err)) end,
+        nil, nil, {},
+        { feed_meta = {}, cached_articles = {} }
+    )
+    assertEq(direct_calls, 0, "manual mode must not auto-fetch full text during feed refresh")
+    assertTrue(Parser.needsFullText(arts[1]), "teaser article should need full text")
+
+    local fetched_ok = false
+    Parser.fetchArticleFullText(arts[1], function(art, src)
+        fetched_ok = true
+        assertEq(src, "direct")
+        assertTrue(#art.full_text > 300)
+    end, function(err)
+        error("unexpected fetchArticleFullText error: " .. tostring(err))
+    end)
+    assertTrue(fetched_ok)
+    assertEq(direct_calls, 1)
+    assertTrue(not Parser.needsFullText(arts[1]), "already enriched article should no longer need full text")
+end)
+
 test("fetchAll handles 304 reuse, direct fallback on FiveFilters failure, and skips recently failed FT", function()
+    local Config = require("modules/data/config")
+    local s = Config.getArticleSettings()
+    s.fulltext_mode = "auto"
+    Config.saveArticleSettings(s)
+
     local ff_calls, direct_calls, feed_calls = 0, 0, 0
     _mock_http_handler = function(_, req)
         if req.url == "https://news.test/rss.xml" then
