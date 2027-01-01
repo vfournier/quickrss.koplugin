@@ -1,46 +1,60 @@
 -- QuickRSS: Settings UI
--- Fixed-size centered popup for configuring article limits.
--- Opened from the hamburger menu in QuickRSSUI.
---
--- Settings managed here:
---   items_per_feed     – how many recent articles to keep per feed after fetching
---   max_cache_age_days – treat cached articles as stale after N days (0 = never)
+-- Centered scrollable popup for configuring source backend (OPML / Inoreader),
+-- article limits, images, full-text extraction, and custom DNS.
 
-local Blitbuffer      = require("ffi/blitbuffer")
-local CenterContainer = require("ui/widget/container/centercontainer")
-local Config          = require("modules/data/config")
-local Icons           = require("modules/ui/icons")
-local Device          = require("device")
-local FrameContainer  = require("ui/widget/container/framecontainer")
-local Geom            = require("ui/geometry")
-local InputContainer  = require("ui/widget/container/inputcontainer")
-local InputDialog     = require("ui/widget/inputdialog")
-local Size            = require("ui/size")
-local SpinWidget      = require("ui/widget/spinwidget")
-local SR              = require("modules/ui/settings_row")
-local TextWidget      = require("ui/widget/textwidget")
-local TitleBar        = require("ui/widget/titlebar")
-local UIManager       = require("ui/uimanager")
-local VerticalGroup   = require("ui/widget/verticalgroup")
-local T               = require("ffi/util").template
-local _               = require("gettext")
+local Blitbuffer          = require("ffi/blitbuffer")
+local CenterContainer     = require("ui/widget/container/centercontainer")
+local Config              = require("modules/data/config")
+local Icons               = require("modules/ui/icons")
+local Device              = require("device")
+local FrameContainer      = require("ui/widget/container/framecontainer")
+local Geom                = require("ui/geometry")
+local InputContainer      = require("ui/widget/container/inputcontainer")
+local InputDialog         = require("ui/widget/inputdialog")
+local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
+local Size                = require("ui/size")
+local SpinWidget          = require("ui/widget/spinwidget")
+local SR                  = require("modules/ui/settings_row")
+local TextWidget          = require("ui/widget/textwidget")
+local TitleBar            = require("ui/widget/titlebar")
+local UIManager           = require("ui/uimanager")
+local VerticalGroup       = require("ui/widget/verticalgroup")
+local T                   = require("ffi/util").template
+local _                   = require("gettext")
 
 local Screen = Device.screen
 
 local DEFAULT_FT_URL = Config.DEFAULT_FT_URL
-local PAD        = SR.PAD
-local ROW_H      = SR.ROW_H
-local VALUE_FACE = SR.VALUE_FACE
+local PAD            = SR.PAD
+local ROW_H          = SR.ROW_H
+local VALUE_FACE     = SR.VALUE_FACE
 
--- ─────────────────────────────────────────────────────────────────────────────
 local SettingsUI = InputContainer:extend{
     name     = "quickrss_settings",
-    on_close = nil,   -- optional callback fired when the popup closes
+    on_close = nil,
 }
 
 local function ageText(days)
     if days == 0 then return _("Never") end
     return T(_("%1 d"), days)
+end
+
+local function backendLabel(backend)
+    return (backend == "inoreader") and _("Inoreader") or _("OPML")
+end
+
+local function ftModeLabel(mode)
+    if mode == "auto" then return _("Auto") end
+    if mode == "off"  then return _("Off")  end
+    return _("On demand")
+end
+
+local function ftUrlLabel(u)
+    if not u or u == "" or u == DEFAULT_FT_URL
+    or u:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) then
+        return _("Built-in")
+    end
+    return _("Custom")
 end
 
 function SettingsUI:init()
@@ -51,14 +65,11 @@ function SettingsUI:init()
         Close = { { "Back" }, doc = "close settings" },
     }
 
-    -- Current settings (merged with defaults)
     self.s = Config.getArticleSettings()
 
-    -- ── Popup width ───────────────────────────────────────────────────────────
     local popup_w = math.floor(screen_w * 0.9)
     local inner_w = popup_w - PAD * 2
 
-    -- ── Title bar ─────────────────────────────────────────────────────────────
     local title_bar = TitleBar:new{
         width            = popup_w,
         title            = Icons.SETTINGS .. "  " .. _("Settings"),
@@ -67,28 +78,39 @@ function SettingsUI:init()
         show_parent      = self,
     }
     local title_bar_h = title_bar:getSize().h
-    -- ── Value TextWidgets (stored so SpinWidget callbacks can update them) ────
-    self.items_val = TextWidget:new{
-        text = tostring(self.s.items_per_feed),
-        face = VALUE_FACE,
-    }
-    self.age_val = TextWidget:new{
-        text = ageText(self.s.max_cache_age_days),
-        face = VALUE_FACE,
-    }
 
-    -- ── Row builder (shared) ────────────────────────────────────────────────
     local function makeRow(label, val_widget, on_tap)
         return SR.makeRow(inner_w, label, val_widget, on_tap)
     end
 
-    -- ── Two rows with a separator between them ────────────────────────────────
+    self.backend_val = TextWidget:new{
+        text = backendLabel(self.s.backend),
+        face = VALUE_FACE,
+    }
+    local row_backend = makeRow(_("Feed source"), self.backend_val,
+                                function() self:_toggleBackend() end)
+
+    self.ino_max_val = TextWidget:new{
+        text = tostring(self.s.inoreader_max_items or 100),
+        face = VALUE_FACE,
+    }
+    local row_ino_max = makeRow(_("Inoreader max unread"), self.ino_max_val,
+                                function() self:_openInoMaxSpin() end)
+
+    self.items_val = TextWidget:new{
+        text = tostring(self.s.items_per_feed),
+        face = VALUE_FACE,
+    }
     local row1 = makeRow(_("Articles per feed"), self.items_val,
                          function() self:_openItemsSpin() end)
-    local row2 = makeRow(_("Max cache age"),     self.age_val,
+
+    self.age_val = TextWidget:new{
+        text = ageText(self.s.max_cache_age_days),
+        face = VALUE_FACE,
+    }
+    local row2 = makeRow(_("Max cache age"), self.age_val,
                          function() self:_openAgeSpin() end)
 
-    -- ── Image toggles ────────────────────────────────────────────────────────
     self.thumb_val = TextWidget:new{
         text = self.s.thumbnails_enabled and _("On") or _("Off"),
         face = VALUE_FACE,
@@ -110,13 +132,6 @@ function SettingsUI:init()
     local row5 = makeRow(_("Card font size"), self.card_font_val,
                          function() self:_openCardFontSpin() end)
 
-    -- ── Full-text extraction ────────────────────────────────────────────────
-    local function ftModeLabel(mode)
-        if mode == "auto" then return _("Auto") end
-        if mode == "off"  then return _("Off")  end
-        return _("On demand")
-    end
-    self._ftModeLabel = ftModeLabel
     self.ft_val = TextWidget:new{
         text = ftModeLabel(self.s.fulltext_mode),
         face = VALUE_FACE,
@@ -124,13 +139,6 @@ function SettingsUI:init()
     local row6 = makeRow(_("Full-text extraction"), self.ft_val,
                          function() self:_toggleFulltext() end)
 
-    local function ftUrlLabel(u)
-        if not u or u == "" or u == DEFAULT_FT_URL
-        or u:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) then
-            return _("Built-in")
-        end
-        return _("Custom")
-    end
     self.ft_url_val = TextWidget:new{
         text = ftUrlLabel(self.s.fulltext_url),
         face = VALUE_FACE,
@@ -138,7 +146,6 @@ function SettingsUI:init()
     local row7 = makeRow(_("Extraction URL"), self.ft_url_val,
                          function() self:_editFulltextUrl() end)
 
-    -- ── Custom DNS ────────────────────────────────────────────────────────────
     self.dns_val = TextWidget:new{
         text = self.s.custom_dns and _("On") or _("Off"),
         face = VALUE_FACE,
@@ -146,21 +153,27 @@ function SettingsUI:init()
     local row8 = makeRow(_("Custom DNS routing"), self.dns_val,
                          function() self:_toggleCustomDns() end)
 
-    self.rows_group = VerticalGroup:new{
-        align = "left",
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row1 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row2 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row3 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row4 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row5 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row6 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row7 },
-        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row8 },
+    local rows = {
+        row_backend, row_ino_max, row1, row2, row3, row4, row5, row6, row7, row8,
     }
+    self.rows_group = VerticalGroup:new{ align = "left" }
+    for _, r in ipairs(rows) do
+        table.insert(self.rows_group, CenterContainer:new{
+            dimen = Geom:new{ w = popup_w, h = ROW_H },
+            r,
+        })
+    end
 
-    -- ── Popup frame ───────────────────────────────────────────────────────────
-    local rows_content_h = ROW_H * 8
-    local popup_h        = title_bar_h + rows_content_h + 2 * Size.border.window
+    local rows_content_h = ROW_H * #rows
+    local max_scroll_h   = math.floor(screen_h * 0.8) - title_bar_h - 2 * Size.border.window
+    local scroll_h       = math.min(rows_content_h, max_scroll_h)
+    local popup_h        = title_bar_h + scroll_h + 2 * Size.border.window
+
+    local scroll = ScrollableContainer:new{
+        dimen       = Geom:new{ w = popup_w, h = scroll_h },
+        show_parent = self,
+        self.rows_group,
+    }
 
     local popup = FrameContainer:new{
         width      = popup_w,
@@ -172,30 +185,63 @@ function SettingsUI:init()
         VerticalGroup:new{
             align = "left",
             title_bar,
-            self.rows_group,
+            scroll,
         },
     }
 
-    -- Full-screen InputContainer so Back key is delivered correctly
     self[1] = CenterContainer:new{
         dimen = Geom:new{ w = screen_w, h = screen_h },
         popup,
     }
 
-    -- Mirror what feed_list.lua does: queue a deferred setDirty so UIManager
-    -- repaints the full popup once self.dimen is populated after the first
-    -- paintTo() pass.  Without this the popup renders incompletely.
     UIManager:setDirty(self, function()
         return "ui", self.dimen
     end)
 end
 
--- ── SpinWidget helpers ────────────────────────────────────────────────────────
+function SettingsUI:_toggleBackend()
+    local next_backend = (self.s.backend == "inoreader") and "opml" or "inoreader"
+    self.s.backend = next_backend
+    Config.saveArticleSettings(self.s)
+    self.backend_val:setText(backendLabel(next_backend))
+    self.rows_group:resetLayout()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+
+    if next_backend == "inoreader" then
+        local Client = require("modules/data/inoreader_client")
+        if not Client.isConfigured() then
+            local InfoMessage = require("ui/widget/infomessage")
+            UIManager:show(InfoMessage:new{
+                text = _("Run scripts/inoreader_auth.py on your computer and copy inoreader.lua to koreader/quickrss/ to finish setup."),
+            })
+        end
+    end
+end
+
+function SettingsUI:_openInoMaxSpin()
+    UIManager:show(SpinWidget:new{
+        title_text      = _("Inoreader max unread"),
+        info_text       = _("Maximum unread articles fetched per Inoreader sync"),
+        value           = self.s.inoreader_max_items or 100,
+        value_min       = 20,
+        value_max       = 300,
+        value_step      = 20,
+        value_hold_step = 50,
+        default_value   = 100,
+        callback = function(spin)
+            self.s.inoreader_max_items = spin.value
+            Config.saveArticleSettings(self.s)
+            self.ino_max_val:setText(tostring(spin.value))
+            self.rows_group:resetLayout()
+            UIManager:setDirty(self, function() return "ui", self.dimen end)
+        end,
+    })
+end
 
 function SettingsUI:_openItemsSpin()
     UIManager:show(SpinWidget:new{
         title_text      = _("Articles per feed"),
-        info_text       = _("How many recent articles to keep from each feed"),
+        info_text       = _("How many recent articles to keep from each feed (OPML mode)"),
         value           = self.s.items_per_feed,
         value_min       = 5,
         value_max       = 100,
@@ -276,7 +322,7 @@ function SettingsUI:_toggleFulltext()
     self.s.fulltext_mode = next_mode
     self.s.fulltext_enabled = (next_mode ~= "off")
     Config.saveArticleSettings(self.s)
-    self.ft_val:setText(self._ftModeLabel(next_mode))
+    self.ft_val:setText(ftModeLabel(next_mode))
     self.rows_group:resetLayout()
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
@@ -322,9 +368,7 @@ function SettingsUI:_editFulltextUrl()
                         local val = (dialog:getInputText() or ""):match("^%s*(.-)%s*$")
                         self.s.fulltext_url = val
                         Config.saveArticleSettings(self.s)
-                        local is_builtin = (val == "" or val == DEFAULT_FT_URL
-                            or val:find("ftr.fivefilters.net/makefulltextfeed.php", 1, true) ~= nil)
-                        self.ft_url_val:setText(is_builtin and _("Built-in") or _("Custom"))
+                        self.ft_url_val:setText(ftUrlLabel(val))
                         self.rows_group:resetLayout()
                         UIManager:setDirty(self, function() return "ui", self.dimen end)
                         UIManager:close(dialog)
@@ -341,9 +385,6 @@ function SettingsUI:onClose()
     UIManager:close(self)
 end
 
--- Called by UIManager after the widget is removed from the stack.
--- Forces a repaint of the area behind the popup so the article list
--- is restored cleanly without leaving ghost pixels.
 function SettingsUI:onCloseWidget()
     UIManager:setDirty(nil, function()
         return "ui", self.dimen

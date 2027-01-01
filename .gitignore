@@ -33,3 +33,7 @@ crash.log
 
 # Project specific
 references/
+inoreader.lua
+inoreader_queue.lua
+!quickrss.koplugin/modules/data/inoreader.lua
+!quickrss.koplugin/modules/data/inoreader_queue.lua

@@ -36,6 +36,8 @@ local DEFAULT_FEEDS = {
 local DEFAULT_FT_URL = ""
 
 local DEFAULT_ARTICLE_SETTINGS = {
+    backend                = "opml",   -- "opml" (standalone) or "inoreader"
+    inoreader_max_items    = 100,      -- max unread items pulled per Inoreader sync
     items_per_feed         = 20,       -- most-recent articles to keep per feed
     max_cache_age_days     = 10,       -- treat cache as empty after this many days (0 = never)
     thumbnails_enabled     = true,     -- download and display feed-list thumbnails
@@ -102,6 +104,10 @@ function Config.getArticleSettings()
     elseif saved and saved.fulltext_enabled == false then
         ft_mode = "off"
     end
+    local backend = DEFAULT_ARTICLE_SETTINGS.backend
+    if saved and (saved.backend == "opml" or saved.backend == "inoreader") then
+        backend = saved.backend
+    end
     local cdns = DEFAULT_ARTICLE_SETTINGS.custom_dns
     if saved and saved.custom_dns ~= nil then
         cdns = saved.custom_dns
@@ -113,6 +119,8 @@ function Config.getArticleSettings()
         return DEFAULT_ARTICLE_SETTINGS[key]
     end
     return {
+        backend                = backend,
+        inoreader_max_items    = num("inoreader_max_items"),
         items_per_feed         = num("items_per_feed"),
         max_cache_age_days     = num("max_cache_age_days"),
         thumbnails_enabled     = thumb,
@@ -154,6 +162,44 @@ function Config.saveReaderSettings(s)
     settings():saveSetting("reader_settings", s):flush()
 end
 
+-- Separate credentials file so it can be generated on a computer via
+-- scripts/inoreader_auth.py and copied to <koreader data dir>/quickrss/inoreader.lua.
+local INOREADER_AUTH_FILE = BASE_DIR .. "/inoreader.lua"
+local _ino_settings
+local function inoSettings()
+    if not _ino_settings then
+        _ino_settings = LuaSettings:open(INOREADER_AUTH_FILE)
+    end
+    return _ino_settings
+end
+
+function Config.getInoreaderAuth()
+    local s = inoSettings()
+    return {
+        client_id     = s:readSetting("client_id") or "",
+        client_secret = s:readSetting("client_secret") or "",
+        access_token  = s:readSetting("access_token") or "",
+        refresh_token = s:readSetting("refresh_token") or "",
+        expires_at    = tonumber(s:readSetting("expires_at")) or 0,
+    }
+end
+
+function Config.saveInoreaderAuth(auth)
+    local s = inoSettings()
+    s:saveSetting("client_id", auth.client_id or "")
+     :saveSetting("client_secret", auth.client_secret or "")
+     :saveSetting("access_token", auth.access_token or "")
+     :saveSetting("refresh_token", auth.refresh_token or "")
+     :saveSetting("expires_at", tonumber(auth.expires_at) or 0)
+     :flush()
+end
+
+function Config.reloadInoreaderAuth()
+    _ino_settings = nil
+    return Config.getInoreaderAuth()
+end
+
 Config.DEFAULT_FT_URL = DEFAULT_FT_URL
+Config.INOREADER_AUTH_FILE = INOREADER_AUTH_FILE
 
 return Config

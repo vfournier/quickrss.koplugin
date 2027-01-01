@@ -61,10 +61,18 @@ function ArticleMenu.show(article, articles, on_change, opts)
     end
 
     local art_settings = Config.getArticleSettings()
+    local function enqueueIfInoreader(fn_name, value)
+        if article.inoreader_id then
+            local InoQueue = require("modules/data/inoreader_queue")
+            InoQueue[fn_name](article.inoreader_id, value)
+        end
+    end
+
     local buttons = {
         {{ text = Icons.SAVE .. "  " .. (article.saved and _("Unsave Article") or _("Save Article")), callback = function()
             UIManager:close(dialog)
             article.saved = not article.saved
+            enqueueIfInoreader("enqueueStar", article.saved)
             if articles then Cache.saveArticles(articles) end
             if on_change then on_change() end
         end }},
@@ -133,6 +141,7 @@ function ArticleMenu.show(article, articles, on_change, opts)
     table.insert(buttons, {{ text = Icons.BOOK .. "  " .. (article.read and _("Mark as Unread") or _("Mark as Read")), callback = function()
         UIManager:close(dialog)
         article.read = not article.read
+        enqueueIfInoreader("enqueueRead", article.read)
         if articles then Cache.saveArticles(articles) end
         if on_change then on_change() end
     end }})

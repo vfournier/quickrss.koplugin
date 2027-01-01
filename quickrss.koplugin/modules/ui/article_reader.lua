@@ -115,6 +115,9 @@ a                    { text-decoration: underline; }
 .meta                { font-size: 0.85em; margin: 0 0 0.8em; }
 .ft-prompt           { text-align: center; margin: 1.4em 0 1em; padding: 0.6em 1em; border: 1px solid #333333; }
 .ft-prompt a         { text-decoration: none; font-weight: bold; }
+.ai-summary-box      { margin: 0.8em 0 1em; padding: 0.7em 0.9em; border: 1px solid #666666; }
+.ai-summary-title    { font-weight: bold; font-size: 0.9em; margin: 0 0 0.4em; }
+.ai-summary-box a    { text-decoration: none; font-weight: bold; }
 hr                   { border: none; border-top: 1px solid #999999; margin: 0.8em 0 1em; }
 figure               { text-align: center; margin: 0.5em 0; }
 ]], font_family, scaled_size, prefs.line_spacing / 10,
@@ -319,6 +322,32 @@ function ArticleReader:_buildHtml()
 
     table.insert(content_parts, '<hr>')
 
+    -- Collapsible Inoreader Intelligence AI summary (when pre-generated via rules/app)
+    if type(self.article.summaries) == "table" and #self.article.summaries > 0 then
+        local first = self.article.summaries[1]
+        local s_title = escapeHtml(first.prompt_name or _("AI Summary"))
+        if self._show_ai_summary then
+            local blocks = {}
+            for _, s in ipairs(self.article.summaries) do
+                local pname = escapeHtml(s.prompt_name or _("AI Summary"))
+                local body_html = (s.summary or ""):gsub("<[sS][cC][rR][iI][pP][tT][^>]*>[%s%S]-</[sS][cC][rR][iI][pP][tT]>", "")
+                table.insert(blocks,
+                    '<p class="ai-summary-title">' .. pname .. '</p>' .. body_html)
+            end
+            table.insert(content_parts,
+                '<div class="ai-summary-box">'
+                .. table.concat(blocks, '<hr>')
+                .. '<p style="text-align:center;margin:0.5em 0 0;"><a href="quickrss-summary:toggle">'
+                .. escapeHtml(_("Hide AI summary")) .. '</a></p></div>')
+        else
+            table.insert(content_parts,
+                '<div class="ai-summary-box" style="text-align:center;">'
+                .. '<a href="quickrss-summary:toggle">'
+                .. escapeHtml(_("Show AI summary") .. " · " .. s_title)
+                .. '</a></div>')
+        end
+    end
+
     -- ── Body content ──────────────────────────────────────────────────────────
     local body = self.article.content or ""
     if body == "" then
@@ -514,6 +543,13 @@ function ArticleReader:_onLinkTapped(link)
         return
     end
 
+    if link.uri == "quickrss-summary:toggle" then
+        self._show_ai_summary = not self._show_ai_summary
+        self.html = self:_buildHtml()
+        self:_applyPrefs(self.prefs)
+        return
+    end
+
     local img_file = link.uri:match("^quickrss%-img:(.+)$")
     if img_file then
         -- Reject path traversal and unsupported/missing files.
@@ -694,6 +730,9 @@ function ArticleReader:_navigateTo(new_idx)
     local target = self.articles[new_idx]
     if not target.read then
         target.read = true
+        if target.inoreader_id then
+            require("modules/data/inoreader_queue").enqueueRead(target.inoreader_id, true)
+        end
         Cache.saveArticles(self.all_articles or self.articles)
     end
     self._navigating = true

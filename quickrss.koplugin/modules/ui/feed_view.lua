@@ -77,6 +77,7 @@ local QuickRSSUI = InputContainer:extend{
     show_page      = 1,
     articles       = {},     -- all articles (unfiltered)
     filtered       = nil,    -- filtered subset, or nil when showing all
+    filter_category = nil,   -- name of the active category/folder filter, or nil for all
     filter_feed    = nil,    -- name of the active feed filter, or nil for all
     filter_unread  = false,  -- when true, show only unread articles
     filter_saved   = false,  -- when true, show only saved articles
@@ -233,7 +234,8 @@ function QuickRSSUI:_fetch()
     self:_showStatus(_("Loading…"))
     UIManager:forceRePaint()
 
-    local dns_active = Config.getArticleSettings().custom_dns
+    local art_settings = Config.getArticleSettings()
+    local dns_active = art_settings.custom_dns
     if dns_active then
         require("modules/lib/dns").install()
     end
@@ -245,16 +247,18 @@ function QuickRSSUI:_fetch()
         end
     end
 
-    local feeds = Config.getFeeds()
-
     -- Load full cache (0 = ignore age) so we preserve saved articles, read state,
     -- fetched_at timestamps, full-text markers, and localized HTML across fetches.
     local old_articles = Cache.loadArticles(0)
     local cached_by_link = {}
+    local cached_by_id = {}
     local old_saved_list = {}
     for _, art in ipairs(old_articles) do
         if art.link and art.link ~= "" then
             cached_by_link[art.link] = art
+        end
+        if art.inoreader_id and art.inoreader_id ~= "" then
+            cached_by_id[art.inoreader_id] = art
         end
         if art.saved then
             table.insert(old_saved_list, art)
@@ -263,28 +267,32 @@ function QuickRSSUI:_fetch()
     local feed_meta = Cache.loadFeedMeta()
     local failed_urls = Cache.loadFailedImages()
 
-    Parser.fetchAll(
-        feeds,
-        function(articles, errors, stats)
-            local AR = require("modules/data/images")
-            local img_settings = Config.getArticleSettings()
-            stats = stats or {}
+    local function on_fetch_success(articles, errors, stats)
+        local AR = require("modules/data/images")
+        local img_settings = Config.getArticleSettings()
+        stats = stats or {}
+        local is_ino = stats.ino_mode == true
 
-            -- Carry over existing thumbnail paths (and preserve state for safety).
-            for _, art in ipairs(articles) do
-                local cached = (art.link ~= "") and cached_by_link[art.link]
-                if cached then
-                    if cached.image_path
-                    and AR.isSupportedImagePath(cached.image_path)
-                    and lfs.attributes(cached.image_path, "mode") == "file" then
-                        art.image_path = cached.image_path
-                    end
+        -- Carry over existing thumbnail paths (and OPML state for safety).
+        -- In Inoreader mode, read/saved flags come from Inoreader + unpushed queue overlay.
+        for _, art in ipairs(articles) do
+            local cached = (art.inoreader_id and art.inoreader_id ~= "" and cached_by_id[art.inoreader_id])
+                or ((art.link and art.link ~= "") and cached_by_link[art.link])
+            if cached then
+                if cached.image_path
+                and AR.isSupportedImagePath(cached.image_path)
+                and lfs.attributes(cached.image_path, "mode") == "file" then
+                    art.image_path = cached.image_path
+                end
+                if not is_ino then
                     if cached.read  then art.read  = true end
                     if cached.saved then art.saved = true end
                     if cached.fetched_at then art.fetched_at = cached.fetched_at end
                 end
             end
+        end
 
+        if not is_ino then
             -- Also preserve any read/saved flags mutated in-memory during this session
             local mem_read, mem_saved = {}, {}
             for _, art in ipairs(self.articles) do
@@ -326,98 +334,117 @@ function QuickRSSUI:_fetch()
                 end
                 articles = kept
             end
+        end
 
-            collectgarbage("collect")
+        collectgarbage("collect")
 
-            local img_ok, img_failed, img_skipped = 0, 0, 0
+        local img_ok, img_failed, img_skipped = 0, 0, 0
 
-            if img_settings.thumbnails_enabled then
-                local thumb_todo = {}
-                for _, art in ipairs(articles) do
-                    if art.image_url and not art.image_path then
-                        table.insert(thumb_todo, art)
-                    end
-                end
-                if #thumb_todo > 0 then
-                    local thumb_msg = _("Downloading thumbnails… (%1/%2)\n%3")
-                    for j, art in ipairs(thumb_todo) do
-                        if not self._closed then
-                            self:_showStatus(T(thumb_msg, j, #thumb_todo,
-                                TextUtil.truncUtf8(art.title or "", 36)))
-                            UIManager:forceRePaint()
-                        end
-                        local fname, reason = AR.downloadImage(art.image_url, {
-                            failed_urls = failed_urls,
-                            base_url    = art.link,
-                        })
-                        if fname then
-                            art.image_path = AR.IMAGE_DIR .. "/" .. fname
-                            if reason ~= "cache_hit" then img_ok = img_ok + 1 end
-                        elseif reason == "skipped_failed" then
-                            img_skipped = img_skipped + 1
-                        else
-                            img_failed = img_failed + 1
-                        end
-                    end
-                end
-            else
-                for _, art in ipairs(articles) do
-                    art.image_path = nil
+        if img_settings.thumbnails_enabled then
+            local thumb_todo = {}
+            for _, art in ipairs(articles) do
+                if art.image_url and not art.image_path then
+                    table.insert(thumb_todo, art)
                 end
             end
-
-            collectgarbage("collect")
-
-            if img_settings.article_images_enabled then
-                local img_arts = {}
-                for _, art in ipairs(articles) do
-                    if art.content
-                    and art.content:find("<[Ii][Mm][Gg]")
-                    and (art.content:find('src%s*=%s*["\']https?://')
-                      or art.content:find('src%s*=%s*["\']//')) then
-                        table.insert(img_arts, art)
+            if #thumb_todo > 0 then
+                local thumb_msg = _("Downloading thumbnails… (%1/%2)\n%3")
+                for j, art in ipairs(thumb_todo) do
+                    if not self._closed then
+                        self:_showStatus(T(thumb_msg, j, #thumb_todo,
+                            TextUtil.truncUtf8(art.title or "", 36)))
+                        UIManager:forceRePaint()
                     end
-                end
-                if #img_arts > 0 then
-                    local img_msg = _("Caching inline images… (%1/%2)\n%3")
-                    for j, art in ipairs(img_arts) do
-                        if not self._closed then
-                            self:_showStatus(T(img_msg, j, #img_arts,
-                                TextUtil.truncUtf8(art.title or "", 36)))
-                            UIManager:forceRePaint()
-                        end
-                        local localized, lstats = AR.localizeImages(
-                            AR.constrainImages(art.content),
-                            { failed_urls = failed_urls, base_url = art.link }
-                        )
-                        art.content = localized
-                        if lstats then
-                            img_ok      = img_ok + (lstats.ok or 0)
-                            img_failed  = img_failed + (lstats.failed or 0)
-                            img_skipped = img_skipped + (lstats.skipped or 0)
-                        end
+                    local fname, reason = AR.downloadImage(art.image_url, {
+                        failed_urls = failed_urls,
+                        base_url    = art.link,
+                    })
+                    if fname then
+                        art.image_path = AR.IMAGE_DIR .. "/" .. fname
+                        if reason ~= "cache_hit" then img_ok = img_ok + 1 end
+                    elseif reason == "skipped_failed" then
+                        img_skipped = img_skipped + 1
+                    else
+                        img_failed = img_failed + 1
                     end
                 end
             end
+        else
+            for _, art in ipairs(articles) do
+                art.image_path = nil
+            end
+        end
 
-            sortByDate(articles)
+        collectgarbage("collect")
+
+        if img_settings.article_images_enabled then
+            local img_arts = {}
+            for _, art in ipairs(articles) do
+                if art.content
+                and art.content:find("<[Ii][Mm][Gg]")
+                and (art.content:find('src%s*=%s*["\']https?://')
+                  or art.content:find('src%s*=%s*["\']//')) then
+                    table.insert(img_arts, art)
+                end
+            end
+            if #img_arts > 0 then
+                local img_msg = _("Caching inline images… (%1/%2)\n%3")
+                for j, art in ipairs(img_arts) do
+                    if not self._closed then
+                        self:_showStatus(T(img_msg, j, #img_arts,
+                            TextUtil.truncUtf8(art.title or "", 36)))
+                        UIManager:forceRePaint()
+                    end
+                    local localized, lstats = AR.localizeImages(
+                        AR.constrainImages(art.content),
+                        { failed_urls = failed_urls, base_url = art.link }
+                    )
+                    art.content = localized
+                    if lstats then
+                        img_ok      = img_ok + (lstats.ok or 0)
+                        img_failed  = img_failed + (lstats.failed or 0)
+                        img_skipped = img_skipped + (lstats.skipped or 0)
+                    end
+                end
+            end
+        end
+
+        sortByDate(articles)
+        if not is_ino then
             Cache.saveFeedMeta(feed_meta)
-            Cache.saveFailedImages(failed_urls)
-            Cache.cleanOrphanedImages(articles)
-            Cache.saveArticles(articles)
+        end
+        Cache.saveFailedImages(failed_urls)
+        Cache.cleanOrphanedImages(articles)
+        Cache.saveArticles(articles)
 
-            cleanupDns()
-            self._fetching = false
+        cleanupDns()
+        self._fetching = false
 
-            if self._closed then return end
+        if self._closed then return end
 
-            if #articles == 0 then
-                self:_showStatus(_("No articles found.\nCheck your feeds."))
+        if #articles == 0 then
+            self:_showStatus(is_ino
+                and _("No unread or starred articles\non Inoreader.")
+                or  _("No articles found.\nCheck your feeds."))
+        else
+            self.articles = articles
+            self:_applyFilter()
+
+            local summary_parts = {}
+            if is_ino then
+                if (stats.ino_pushed or 0) > 0 then
+                    table.insert(summary_parts, T(_("%1 synced up"), stats.ino_pushed))
+                end
+                table.insert(summary_parts, T(_("%1 pulled"), stats.ino_pulled or #articles))
+                if stats.quota then
+                    if stats.quota.zone1_usage and stats.quota.zone1_limit then
+                        table.insert(summary_parts, "Z1 " .. stats.quota.zone1_usage .. "/" .. stats.quota.zone1_limit)
+                    end
+                    if stats.quota.zone2_usage and stats.quota.zone2_limit then
+                        table.insert(summary_parts, "Z2 " .. stats.quota.zone2_usage .. "/" .. stats.quota.zone2_limit)
+                    end
+                end
             else
-                self.articles = articles
-                self:_applyFilter()
-
-                local summary_parts = {}
                 if (stats.feeds_304 or 0) > 0 then
                     table.insert(summary_parts, T(_("%1 unchanged"), stats.feeds_304))
                 end
@@ -427,39 +454,62 @@ function QuickRSSUI:_fetch()
                 if (stats.ft_failed or 0) > 0 then
                     table.insert(summary_parts, T(_("%1 full-text failed"), stats.ft_failed))
                 end
-                if img_failed > 0 then
-                    table.insert(summary_parts, T(_("%1 images failed"), img_failed))
-                end
-                if errors and #errors > 0 then
-                    table.insert(summary_parts, T(_("%1 feed(s) failed"), #errors))
-                end
-                if #summary_parts > 0 then
-                    local Notification = require("ui/widget/notification")
-                    UIManager:show(Notification:new{
-                        text = table.concat(summary_parts, " · "),
-                    })
-                end
             end
-        end,
-        function(err)
-            cleanupDns()
-            self._fetching = false
-            if not self._closed then
-                self:_showStatus(T(_("Could not load feeds:\n%1"), err))
+            if img_failed > 0 then
+                table.insert(summary_parts, T(_("%1 images failed"), img_failed))
             end
-        end,
+            if errors and #errors > 0 then
+                table.insert(summary_parts, is_ino
+                    and T(_("%1 sync warning(s)"), #errors)
+                    or  T(_("%1 feed(s) failed"), #errors))
+            end
+            if #summary_parts > 0 then
+                local Notification = require("ui/widget/notification")
+                UIManager:show(Notification:new{
+                    text = table.concat(summary_parts, " · "),
+                })
+            end
+        end
+    end
+
+    local function on_fetch_error(err)
+        cleanupDns()
+        self._fetching = false
+        if not self._closed then
+            self:_showStatus(T(
+                art_settings.backend == "inoreader"
+                    and _("Could not sync Inoreader:\n%1")
+                    or  _("Could not load feeds:\n%1"),
+                err
+            ))
+        end
+    end
+
+    local function on_status(msg)
+        if not self._closed then
+            self:_showStatus(msg)
+            UIManager:forceRePaint()
+        end
+    end
+
+    if art_settings.backend == "inoreader" then
+        local Inoreader = require("modules/data/inoreader")
+        Inoreader.sync(cached_by_link, cached_by_id, on_fetch_success, on_fetch_error, on_status)
+        return
+    end
+
+    local feeds = Config.getFeeds()
+    Parser.fetchAll(
+        feeds,
+        on_fetch_success,
+        on_fetch_error,
         function(name, i, total)
             if not self._closed then
                 self:_showStatus(T(_("Fetching %1…\n(%2 of %3)"), name, i, total))
                 UIManager:forceRePaint()
             end
         end,
-        function(msg)
-            if not self._closed then
-                self:_showStatus(msg)
-                UIManager:forceRePaint()
-            end
-        end,
+        on_status,
         cached_by_link,
         {
             feed_meta       = feed_meta,
@@ -504,16 +554,19 @@ end
 
 -- Show the hamburger dropdown menu.
 function QuickRSSUI:_openMenu()
+    local is_ino = Config.getArticleSettings().backend == "inoreader"
     local dialog
     dialog = ButtonDialog:new{
         buttons = {
             -- Primary action: full-width fetch button
-            {{ text = Icons.FETCH .. "  " .. _("Fetch Articles"), callback = function()
+            {{ text = Icons.FETCH .. "  " .. (is_ino and _("Sync Inoreader") or _("Fetch Articles")), callback = function()
                 UIManager:close(dialog)
                 local ConfirmBox = require("ui/widget/confirmbox")
                 UIManager:show(ConfirmBox:new{
-                    text = _("Fetch articles from all feeds?\nThis may take a moment."),
-                    ok_text = _("Fetch"),
+                    text = is_ino
+                        and _("Sync reading status, unread, and starred articles with Inoreader?")
+                        or  _("Fetch articles from all feeds?\nThis may take a moment."),
+                    ok_text = is_ino and _("Sync") or _("Fetch"),
                     ok_callback = function()
                         -- Defer to next tick so the ConfirmBox visually
                         -- closes before the blocking fetch begins.
@@ -559,17 +612,25 @@ end
 -- Ask for confirmation, then wipe the article cache and images.
 function QuickRSSUI:_clearCache()
     local ConfirmBox = require("ui/widget/confirmbox")
+    local msg = _("Clear all cached articles and images?")
+    if Config.getArticleSettings().backend == "inoreader" then
+        local qcount = require("modules/data/inoreader_queue").count()
+        if qcount > 0 then
+            msg = msg .. "\n" .. T(_("(%1 pending Inoreader action(s) will be kept.)"), qcount)
+        end
+    end
     UIManager:show(ConfirmBox:new{
-        text = _("Clear all cached articles and images?"),
+        text = msg,
         ok_text = _("Clear"),
         ok_callback = function()
             local saved = Cache.clearCache()
-            self.articles      = saved
-            self.filtered      = nil
-            self.filter_feed   = nil
-            self.filter_unread = false
-            self.filter_saved  = false
-            self.show_page     = 1
+            self.articles        = saved
+            self.filtered        = nil
+            self.filter_category = nil
+            self.filter_feed     = nil
+            self.filter_unread   = false
+            self.filter_saved    = false
+            self.show_page       = 1
             self:_updateFilterButton()
             if #saved > 0 then
                 self:_applyFilter()
@@ -581,7 +642,7 @@ function QuickRSSUI:_clearCache()
 end
 
 -- Remove all read articles from the cache and remember their links so
--- they don't reappear on future fetches.
+-- they don't reappear on future fetches (OPML) or queue them read (Inoreader).
 function QuickRSSUI:_clearReadArticles()
     local read_count = 0
     for _, art in ipairs(self.articles) do
@@ -594,22 +655,32 @@ function QuickRSSUI:_clearReadArticles()
         return
     end
 
+    local is_ino = Config.getArticleSettings().backend == "inoreader"
     local ConfirmBox = require("ui/widget/confirmbox")
     UIManager:show(ConfirmBox:new{
-        text = T(_("Clear %1 read article(s)?\nThey won't reappear on future fetches."), read_count),
+        text = is_ino
+            and T(_("Clear %1 read article(s)?\nThey will be marked read on Inoreader on next sync."), read_count)
+            or  T(_("Clear %1 read article(s)?\nThey won't reappear on future fetches."), read_count),
         ok_text = _("Clear"),
         ok_callback = function()
-            -- Add read article links to the dismissed set (skip saved articles)
-            local dismissed = Cache.loadDismissed()
+            local InoQueue = require("modules/data/inoreader_queue")
+            local dismissed = (not is_ino) and Cache.loadDismissed() or nil
             local kept = {}
             for _, art in ipairs(self.articles) do
-                if art.read and not art.saved and art.link then
-                    dismissed[art.link] = true
+                if art.read and not art.saved then
+                    if art.inoreader_id then
+                        InoQueue.enqueueRead(art.inoreader_id, true)
+                    end
+                    if not is_ino and art.link then
+                        dismissed[art.link] = true
+                    end
                 else
                     table.insert(kept, art)
                 end
             end
-            Cache.saveDismissed(dismissed)
+            if not is_ino then
+                Cache.saveDismissed(dismissed)
+            end
             self.articles = kept
             Cache.saveArticles(self.articles)
             Cache.cleanOrphanedImages(self.articles)
@@ -631,15 +702,21 @@ function QuickRSSUI:_deleteSavedArticles()
         return
     end
 
+    local is_ino = Config.getArticleSettings().backend == "inoreader"
     local ConfirmBox = require("ui/widget/confirmbox")
     UIManager:show(ConfirmBox:new{
-        text = T(_("Delete %1 saved article(s)?"), saved_count),
+        text = is_ino
+            and T(_("Delete %1 saved article(s)?\nThey will be unstarred on Inoreader on next sync."), saved_count)
+            or  T(_("Delete %1 saved article(s)?"), saved_count),
         ok_text = _("Delete"),
         ok_callback = function()
+            local InoQueue = require("modules/data/inoreader_queue")
             local kept = {}
             for _, art in ipairs(self.articles) do
                 if not art.saved then
                     table.insert(kept, art)
+                elseif art.inoreader_id then
+                    InoQueue.enqueueStar(art.inoreader_id, false)
                 end
             end
             self.articles = kept
@@ -688,9 +765,29 @@ function QuickRSSUI:_openAbout()
     })
 end
 
--- Apply the current feed + unread filters and rebuild the displayed list.
+local function hasCategory(art, cat)
+    if not cat then return true end
+    if art.category == cat then return true end
+    if type(art.categories) == "table" then
+        for _, c in ipairs(art.categories) do
+            if c == cat then return true end
+        end
+    end
+    return false
+end
+
+-- Apply the current category + feed + unread + saved filters and rebuild the displayed list.
 function QuickRSSUI:_applyFilter(keep_page)
     local list = self.articles
+    if self.filter_category then
+        local by_cat = {}
+        for _, art in ipairs(list) do
+            if hasCategory(art, self.filter_category) then
+                table.insert(by_cat, art)
+            end
+        end
+        list = by_cat
+    end
     if self.filter_feed then
         local by_feed = {}
         for _, art in ipairs(list) do
@@ -725,17 +822,31 @@ function QuickRSSUI:_applyFilter(keep_page)
     self:_populateItems()
 end
 
--- Open a dialog to pick feed filter and unread toggle.
+-- Open a dialog to pick category/folder filter, feed filter, and unread/saved toggles.
 function QuickRSSUI:_openFilterDialog()
-    -- Collect unique feed names from articles
-    local seen = {}
-    local feed_names = {}
+    -- Collect unique categories and feed names from articles
+    local seen_cats, categories = {}, {}
+    local seen_feeds, feed_names = {}, {}
     for _, art in ipairs(self.articles) do
-        if art.source and not seen[art.source] then
-            seen[art.source] = true
-            table.insert(feed_names, art.source)
+        if type(art.categories) == "table" and #art.categories > 0 then
+            for _, c in ipairs(art.categories) do
+                if c and c ~= "" and not seen_cats[c] then
+                    seen_cats[c] = true
+                    table.insert(categories, c)
+                end
+            end
+        elseif art.category and art.category ~= "" and not seen_cats[art.category] then
+            seen_cats[art.category] = true
+            table.insert(categories, art.category)
+        end
+        if art.source and not seen_feeds[art.source] then
+            if not self.filter_category or hasCategory(art, self.filter_category) then
+                seen_feeds[art.source] = true
+                table.insert(feed_names, art.source)
+            end
         end
     end
+    table.sort(categories)
     table.sort(feed_names)
 
     local check = "\u{f00c}  "  -- NerdFont check mark prefix
@@ -763,16 +874,46 @@ function QuickRSSUI:_openFilterDialog()
                self:_applyFilter()
            end
         }},
-        -- All Feeds
-        {{ text = (self.filter_feed == nil and check or "") .. _("All Feeds"),
-           callback = function()
-               UIManager:close(dialog)
-               self.filter_feed = nil
-               self:_updateFilterButton()
-               self:_applyFilter()
-           end
-        }},
     }
+
+    if #categories > 0 then
+        table.insert(buttons, {
+            { text = (self.filter_category == nil and check or "") .. _("All Categories"),
+              callback = function()
+                  UIManager:close(dialog)
+                  self.filter_category = nil
+                  self.filter_feed = nil
+                  self:_updateFilterButton()
+                  self:_applyFilter()
+              end
+            }
+        })
+        for _, cat in ipairs(categories) do
+            table.insert(buttons, {
+                { text = (self.filter_category == cat and check or "") .. cat,
+                  callback = function()
+                      UIManager:close(dialog)
+                      self.filter_category = cat
+                      self.filter_feed = nil
+                      self:_updateFilterButton()
+                      self:_applyFilter()
+                  end
+                }
+            })
+        end
+    end
+
+    -- All Feeds
+    table.insert(buttons, {
+        { text = (self.filter_feed == nil and check or "") .. _("All Feeds"),
+          callback = function()
+              UIManager:close(dialog)
+              self.filter_feed = nil
+              self:_updateFilterButton()
+              self:_applyFilter()
+          end
+        }
+    })
     for _, name in ipairs(feed_names) do
         table.insert(buttons, {
             { text = (self.filter_feed == name and check or "") .. name,
@@ -794,11 +935,13 @@ function QuickRSSUI:_openFilterDialog()
     UIManager:show(dialog)
 end
 
--- Update the filter button text to reflect current feed + unread state.
+-- Update the filter button text to reflect current category + feed + unread/saved state.
 function QuickRSSUI:_updateFilterButton()
     local label = Icons.FILTER .. "  "
     if self.filter_feed then
-        label = label .. self.filter_feed
+        label = label .. TextUtil.truncUtf8(self.filter_feed, 24)
+    elseif self.filter_category then
+        label = label .. TextUtil.truncUtf8(self.filter_category, 24)
     else
         label = label .. _("All Feeds")
     end
@@ -873,6 +1016,9 @@ function QuickRSSUI:_populateItems()
                 if not article.read then
                     article.read = true
                     marked_read = true
+                    if article.inoreader_id then
+                        require("modules/data/inoreader_queue").enqueueRead(article.inoreader_id, true)
+                    end
                     Cache.saveArticles(self.articles)
                 end
                 local InfoMessage = require("ui/widget/infomessage")

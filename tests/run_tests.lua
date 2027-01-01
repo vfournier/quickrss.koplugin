@@ -24,6 +24,16 @@ local function make_ltn12()
                 end
             end,
         },
+        source = {
+            string = function(s)
+                local sent = false
+                return function()
+                    if sent then return nil end
+                    sent = true
+                    return s
+                end
+            end,
+        },
     }
 end
 
@@ -136,6 +146,96 @@ package.preload["util"] = function()
             end))
         end,
     }
+end
+package.preload["json"] = function()
+    local function decode(str)
+        local i = 1
+        local len = #str
+        local parse_val
+        local function skip_ws()
+            while i <= len and str:sub(i, i):match("[ \t\r\n]") do i = i + 1 end
+        end
+        local function parse_str()
+            i = i + 1 -- skip opening quote
+            local out = {}
+            while i <= len do
+                local c = str:sub(i, i)
+                if c == '"' then
+                    i = i + 1
+                    return table.concat(out)
+                elseif c == "\\" then
+                    i = i + 1
+                    local e = str:sub(i, i)
+                    local map = { n = "\n", r = "\r", t = "\t", ['"'] = '"', ["\\"] = "\\", ["/"] = "/" }
+                    if e == "u" then
+                        local hex = str:sub(i + 1, i + 4)
+                        local cp = tonumber(hex, 16) or 0
+                        out[#out + 1] = string.char(cp < 128 and cp or 63)
+                        i = i + 5
+                    else
+                        out[#out + 1] = map[e] or e
+                        i = i + 1
+                    end
+                else
+                    out[#out + 1] = c
+                    i = i + 1
+                end
+            end
+            error("unterminated json string")
+        end
+        local function parse_arr()
+            i = i + 1
+            local arr = {}
+            skip_ws()
+            if str:sub(i, i) == "]" then i = i + 1; return arr end
+            while i <= len do
+                skip_ws()
+                arr[#arr + 1] = parse_val()
+                skip_ws()
+                local c = str:sub(i, i)
+                if c == "]" then i = i + 1; return arr end
+                if c ~= "," then error("expected ',' or ']' at " .. i) end
+                i = i + 1
+            end
+            error("unterminated json array")
+        end
+        local function parse_obj()
+            i = i + 1
+            local obj = {}
+            skip_ws()
+            if str:sub(i, i) == "}" then i = i + 1; return obj end
+            while i <= len do
+                skip_ws()
+                local k = parse_str()
+                skip_ws()
+                if str:sub(i, i) ~= ":" then error("expected ':' at " .. i) end
+                i = i + 1
+                skip_ws()
+                obj[k] = parse_val()
+                skip_ws()
+                local c = str:sub(i, i)
+                if c == "}" then i = i + 1; return obj end
+                if c ~= "," then error("expected ',' or '}' at " .. i) end
+                i = i + 1
+            end
+            error("unterminated json object")
+        end
+        parse_val = function()
+            skip_ws()
+            local c = str:sub(i, i)
+            if c == '"' then return parse_str() end
+            if c == "{" then return parse_obj() end
+            if c == "[" then return parse_arr() end
+            if str:sub(i, i + 3) == "true" then i = i + 4; return true end
+            if str:sub(i, i + 4) == "false" then i = i + 5; return false end
+            if str:sub(i, i + 3) == "null" then i = i + 4; return nil end
+            local num = str:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", i)
+            if num and #num > 0 then i = i + #num; return tonumber(num) end
+            error("unexpected json char '" .. c .. "' at " .. i)
+        end
+        return parse_val()
+    end
+    return { decode = decode }
 end
 
 -- ── Test runner ──────────────────────────────────────────────────────────────
@@ -585,6 +685,286 @@ test("isUnformattedWallOfText triggers full-text fetch to restore paragraphs", f
     assertTrue(fetched_page, "expected direct fetch for unformatted wall-of-text RSS")
     assertEq(got_stats.ft_direct, 1)
     assertTrue(got_arts[1].content:find("<p>", 1, true) ~= nil, "expected formatted <p> HTML")
+end)
+
+-- ── 8. Http.post & Inoreader Pro tests ───────────────────────────────────────
+print("== Http.post / Inoreader ==")
+
+test("Http.post sends form body, Content-Length, converts 302 to GET, and strips Authorization cross-host", function()
+    local calls = {}
+    _mock_http_handler = function(_, req)
+        local body_chunks = {}
+        if req.source then
+            while true do
+                local c = req.source()
+                if not c then break end
+                body_chunks[#body_chunks + 1] = c
+            end
+        end
+        table.insert(calls, {
+            method  = req.method,
+            url     = req.url,
+            headers = req.headers,
+            body    = table.concat(body_chunks),
+        })
+        if #calls == 1 then
+            return 1, 302, { Location = "https://other.example.org/done" }
+        end
+        return writeSink(req, "DONE"), 200, {}
+    end
+
+    local resp, err = Http.post("https://api.example.com/submit", "a=1&b=2", {
+        headers = { Authorization = "Bearer secret123" },
+    })
+    assertTrue(resp ~= nil, err)
+    assertEq(resp.status, 200)
+    assertEq(resp.body, "DONE")
+    assertEq(calls[1].method, "POST")
+    assertEq(calls[1].body, "a=1&b=2")
+    assertEq(calls[1].headers["Content-Length"], "7")
+    assertEq(calls[1].headers["Content-Type"], "application/x-www-form-urlencoded")
+    assertEq(calls[1].headers["Authorization"], "Bearer secret123")
+    assertEq(calls[2].method, "GET", "302 must convert POST to GET")
+    assertEq(calls[2].headers["Authorization"], nil, "Authorization must be stripped on cross-host redirect")
+    assertEq(calls[2].headers["Content-Length"], nil, "Content-Length must be dropped on POST->GET")
+end)
+
+test("inoreader_queue deduplicates ops, preserves newer conflicting op on clearItems, and normalises IDs", function()
+    local Q = require("modules/data/inoreader_queue")
+    Q.clearAll()
+    assertEq(Q.shortId("tag:google.com,2005:reader/item/0000000000abcdef"), "0000000000abcdef")
+    assertEq(Q.shortId("0000000000abcdef"), "0000000000abcdef")
+    assertEq(Q.shortId(""), nil)
+
+    assertTrue(Q.enqueueRead("tag:google.com,2005:reader/item/id1", true))
+    assertTrue(Q.enqueueRead("id1", false)) -- override read -> unread
+    assertTrue(Q.enqueueRead("id2", true))
+    assertTrue(Q.enqueueStar("id3", true))
+    assertTrue(Q.enqueueStar("id4", false))
+    assertEq(Q.count(), 4)
+
+    local p = Q.getPending()
+    assertEq(#p.mark_read, 1)
+    assertEq(p.mark_read[1], "id2")
+    assertEq(#p.mark_unread, 1)
+    assertEq(p.mark_unread[1], "id1")
+    assertEq(#p.star, 1)
+    assertEq(p.star[1], "id3")
+    assertEq(#p.unstar, 1)
+    assertEq(p.unstar[1], "id4")
+
+    -- expected_op mismatch must NOT delete newer state
+    Q.clearItems("read", { "id1" }, "read")
+    assertEq(Q.count(), 4)
+    Q.clearItems("read", { "id1" }, "unread")
+    assertEq(Q.count(), 3)
+    Q.clearAll()
+    assertEq(Q.count(), 0)
+end)
+
+test("inoreader_client refreshes token, retries 401 once, sends edit-tag, and tracks quota headers", function()
+    local Config = require("modules/data/config")
+    local Client = require("modules/data/inoreader_client")
+
+    Config.saveInoreaderAuth({
+        client_id     = "cid",
+        client_secret = "csecret",
+        access_token  = "stale-tok",
+        refresh_token = "rtok-1",
+        expires_at    = os.time() + 3600,
+    })
+
+    local refresh_calls, stream_calls = 0, 0
+    local captured_edit_bodies = {}
+    _mock_http_handler = function(_, req)
+        local body_chunks = {}
+        if req.source then
+            while true do
+                local c = req.source()
+                if not c then break end
+                body_chunks[#body_chunks + 1] = c
+            end
+        end
+        local req_body = table.concat(body_chunks)
+
+        if req.url == "https://www.inoreader.com/oauth2/token" then
+            refresh_calls = refresh_calls + 1
+            return writeSink(req, '{"access_token":"fresh-tok","refresh_token":"rtok-2","expires_in":86400}'),
+                200, { ["Content-Type"] = "application/json" }
+        elseif req.url:find("/stream/contents/", 1, true) then
+            stream_calls = stream_calls + 1
+            if req.headers["Authorization"] == "Bearer stale-tok" then
+                return writeSink(req, "Unauthorized"), 401, {}
+            end
+            assertTrue(req.url:find("summaries=1", 1, true) ~= nil, "summaries=1 must be requested")
+            assertTrue(req.url:find("xt=user%%2F%%2D%%2Fstate%%2Fcom%%2Egoogle%%2Fread", 1, true) ~= nil
+                or req.url:find("xt=user%2F-%2Fstate%2Fcom.google%2Fread", 1, true) ~= nil,
+                "xt=read must be requested: " .. req.url)
+            return writeSink(req, '{"items":[]}'), 200, {
+                ["X-Reader-Zone1-Usage"] = "7",
+                ["X-Reader-Zone1-Limit"] = "100",
+                ["X-Reader-Zone2-Usage"] = "3",
+                ["X-Reader-Zone2-Limit"] = "100",
+                ["X-Reader-Limits-Reset-After"] = "3600",
+            }
+        elseif req.url:find("/edit%-tag$") then
+            table.insert(captured_edit_bodies, req_body)
+            return writeSink(req, "OK"), 200, {}
+        end
+        return nil, "unexpected " .. req.url
+    end
+
+    local data, err = Client.fetchStream("user/-/state/com.google/reading-list", {
+        n = 50, exclude_read = true, summaries = true,
+    })
+    assertTrue(data ~= nil, err)
+    assertEq(refresh_calls, 1, "401 must trigger exactly one token refresh")
+    assertEq(stream_calls, 2, "401 must retry stream request once")
+    assertEq(Config.getInoreaderAuth().access_token, "fresh-tok")
+    assertEq(Config.getInoreaderAuth().refresh_token, "rtok-2")
+
+    local quota = Client.getQuota()
+    assertEq(quota.zone1_usage, 7)
+    assertEq(quota.zone1_limit, 100)
+    assertEq(quota.zone2_usage, 3)
+
+    local ok_r, err_r = Client.markReadBatch({ "aaa", "bbb" })
+    assertTrue(ok_r, err_r)
+    assertTrue(captured_edit_bodies[1]:find("i=aaa", 1, true) and captured_edit_bodies[1]:find("i=bbb", 1, true))
+    assertTrue(captured_edit_bodies[1]:find("a=", 1, true) ~= nil)
+
+    local ok_u, err_u = Client.markUnread("ccc")
+    assertTrue(ok_u, err_u)
+    assertTrue(captured_edit_bodies[2]:find("r=", 1, true) ~= nil)
+    assertTrue(captured_edit_bodies[2]:find("i=ccc", 1, true) ~= nil)
+
+    local ok_s, err_s = Client.starBatch({ "ddd" }, true)
+    assertTrue(ok_s, err_s)
+    assertTrue(captured_edit_bodies[3]:find("starred", 1, true) ~= nil)
+end)
+
+test("inoreader.sync pushes queue first, pulls continuation + starred, preserves cached localized HTML and summaries", function()
+    local Config    = require("modules/data/config")
+    local Q         = require("modules/data/inoreader_queue")
+    local Inoreader = require("modules/data/inoreader")
+
+    Config.saveInoreaderAuth({
+        client_id     = "cid",
+        client_secret = "csecret",
+        access_token  = "valid-tok",
+        refresh_token = "rtok-2",
+        expires_at    = os.time() + 3600,
+    })
+    local s = Config.getArticleSettings()
+    s.inoreader_max_items = 100
+    Config.saveArticleSettings(s)
+
+    Q.clearAll()
+    Q.enqueueRead("item_old", true)
+    Q.enqueueUnread_dummy = nil
+    Q.enqueueRead("item_fail", false) -- will fail to push, must stay unread
+
+    local call_order = {}
+    _mock_http_handler = function(_, req)
+        local body_chunks = {}
+        if req.source then
+            while true do
+                local c = req.source()
+                if not c then break end
+                body_chunks[#body_chunks + 1] = c
+            end
+        end
+        local req_body = table.concat(body_chunks)
+
+        if req.url:find("/edit%-tag$") then
+            if req_body:find("item_fail", 1, true) then
+                table.insert(call_order, "push_unread_fail")
+                return writeSink(req, "Err"), 500, {}
+            end
+            table.insert(call_order, "push_read")
+            return writeSink(req, "OK"), 200, { ["X-Reader-Zone2-Usage"] = "1", ["X-Reader-Zone2-Limit"] = "100" }
+        elseif req.url:find("reading%-list") and not req.url:find("c=page2") then
+            table.insert(call_order, "pull_page1")
+            local payload = [[{"continuation":"page2","items":[{
+                "id":"tag:google.com,2005:reader/item/item_1",
+                "title":"DFIR Report",
+                "published":1767225600,
+                "canonical":[{"href":"https://dfir.test/1"}],
+                "origin":{"title":"DFIR Blog"},
+                "categories":["user/12345/label/DFIR Forensics","user/12345/label/Threat Intelligence"],
+                "summary":{"content":"<p>Short snippet</p><img src=\"https://dfir.test/a.png\">"},
+                "summaries":[{"id":"s1","prompt_name":"Key Takeaways","summary":"<p>Bullet summary</p>"}]
+            }]}]]
+            return writeSink(req, payload), 200, { ["X-Reader-Zone1-Usage"] = "1", ["X-Reader-Zone1-Limit"] = "100" }
+        elseif req.url:find("c=page2") then
+            table.insert(call_order, "pull_page2")
+            local payload = [[{"items":[{
+                "id":"tag:google.com,2005:reader/item/item_fail",
+                "title":"Queued Unread",
+                "published":1767225000,
+                "alternate":[{"href":"https://dfir.test/2"}],
+                "origin":{"title":"Sec Blog"},
+                "categories":["user/12345/state/com.google/read","user/12345/label/General Security"],
+                "summary":{"content":"<p>Body 2</p>"}
+            }]}]]
+            return writeSink(req, payload), 200, {}
+        elseif req.url:find("starred") then
+            table.insert(call_order, "pull_starred")
+            local payload = [[{"items":[{
+                "id":"tag:google.com,2005:reader/item/item_star",
+                "title":"Starred Guide",
+                "published":1767200000,
+                "canonical":[{"href":"https://dfir.test/star"}],
+                "origin":{"title":"Guide"},
+                "categories":["user/12345/state/com.google/starred","user/12345/state/com.google/read"],
+                "summary":{"content":"<p>Saved guide</p>"}
+            }]}]]
+            return writeSink(req, payload), 200, {}
+        end
+        return nil, "unexpected " .. req.url
+    end
+
+    local cached_by_id = {
+        item_1 = {
+            inoreader_id    = "item_1",
+            fulltext_source = "direct",
+            content         = '<p>Localized full text</p><img src="abc.png">',
+            full_text       = "Localized full text",
+            snippet         = "Localized snippet",
+            fetched_at      = 123456,
+        },
+    }
+    local got_arts, got_errs, got_stats
+    Inoreader.sync({}, cached_by_id,
+        function(a, e, st) got_arts = a; got_errs = e; got_stats = st end,
+        function(err) error("unexpected sync error: " .. tostring(err)) end
+    )
+
+    assertEq(call_order[1], "push_read", "queue read push must run before pull")
+    assertEq(call_order[2], "push_unread_fail")
+    assertEq(call_order[3], "pull_page1")
+    assertEq(call_order[4], "pull_page2")
+    assertEq(call_order[5], "pull_starred")
+
+    assertEq(#got_arts, 3)
+    assertEq(got_stats.ino_mode, true)
+    assertEq(got_stats.ino_pushed, 1)
+    assertEq(got_stats.ino_pulled, 3)
+    assertEq(#got_errs, 1, "failed unread push should record a warning")
+
+    local by_id = {}
+    for _, a in ipairs(got_arts) do by_id[a.inoreader_id] = a end
+
+    assertEq(by_id.item_1.category, "DFIR Forensics")
+    assertEq(#by_id.item_1.categories, 2)
+    assertEq(by_id.item_1.fulltext_source, "direct", "cached full-text must be preserved")
+    assertEq(by_id.item_1.content, '<p>Localized full text</p><img src="abc.png">')
+    assertEq(by_id.item_1.fetched_at, 123456)
+    assertEq(by_id.item_1.summaries[1].prompt_name, "Key Takeaways")
+    assertEq(by_id.item_fail.read, false, "unpushed unread op must keep local read=false")
+    assertEq(by_id.item_star.saved, true)
+    assertEq(Q.count(), 1, "only failed item_fail should remain queued")
+    Q.clearAll()
 end)
 
 -- Cleanup temp directory
